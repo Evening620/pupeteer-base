@@ -4,10 +4,9 @@
 
 ## 1. GPU 服务器准备
 
-下面命令从解压后的 Puppeteer 目录运行。Python 3.11 或 3.12，Linux。推理服务可以用已有的 vLLM 环境。路由、采样与统计用单独的轻量实验环境，路由 MLP 默认跑 CPU。无需安装原仓库的整套工具依赖。
+在 GPU 服务器上进入 Git 仓库根目录（包含 `pilot/` 和 `puppeteer/`）。以下命令适用于 Linux 和 Python 3.11 或 3.12。推理服务可以用已有的 vLLM 环境。路由、采样与统计用单独的轻量实验环境，路由 MLP 默认跑 CPU。无需安装原仓库的整套工具依赖。
 
 ```bash
-cd Puppeteer
 unset PYTHONPATH PYTHONHOME
 python -m venv .pilot-venv
 source .pilot-venv/bin/activate
@@ -45,7 +44,9 @@ python -m pilot prepare --modelscope
 
 ## 2. 两张 32 GB GPU 的快速实验
 
-已下载模型和数据时，直接用下面两个终端运行。解压新版到全新目录时，可用 MODEL_DIR 指向已有权重目录，再复制旧版的 pilot/data 目录。不要复制另一个机器的虚拟环境。旧版服务仍占显存时，优先使用本节后面的共享模式，或先正常停掉自己的旧服务。
+本地推送代码后，在服务器仓库根目录执行 `git pull --ff-only`。Git 忽略模型目录 `models/`、数据目录 `pilot/{ms,raw,data}/`、实验结果 `runs/` 和虚拟环境 `.pilot-venv/`。在原目录更新时可继续使用已有文件，无需重复下载。若依赖文件有改动，在实验环境重新执行 `python -m pip install -r pilot/requirements.txt`。更新运行中的服务代码后，重启相应服务以加载新版。
+
+已下载模型和数据时，直接用下面两个终端运行。如果权重放在仓库外，在终端 A 设置 `MODEL_DIR` 指向两个模型目录的父目录。旧版服务仍占显存时，优先使用本节后面的共享模式，或先正常停掉自己的旧服务。
 
 **终端 A，vLLM 环境**。在 Puppeteer 目录启动两套服务。先加载两张卡各自的编码器，再启动各自的智能体，看到 `BOTH GPUS READY` 后保持终端开启。Ctrl+C 关闭本次启动的四个服务。
 
