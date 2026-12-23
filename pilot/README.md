@@ -42,11 +42,46 @@ python -m pilot prepare --modelscope
 
 训练集按题面去空白后的哈希去重并排除测试题。7500 条中排除 2 条重复和 4 条无法提取框内答案的样本。固定种子 2025 划分 6494 题训练与结构发现、500 题配对验证、500 题开发。最终评测独立保留 MATH-500 的 500 题及 AIME 2025 的 30 题。清单在 pilot/data/manifest.json。未做语义近重复检查，不能排除预训练污染。MATH 取最后一个完整框内答案做字符串匹配及 Math-Verify 等价判定，AIME 要求框内一至三位整数。无框、末框残缺、未处理的 FAIL 记错。符号、单位和多解题需要抽查。
 
-## 2. 两张 32 GB GPU 的快速实验
+## 2. 两台独立租用的服务器，每台 1 张 32 GB GPU
 
 本地推送代码后，在服务器仓库根目录执行 `git pull --ff-only`。Git 忽略模型目录 `models/`、数据目录 `pilot/{ms,raw,data}/`、实验结果 `runs/` 和虚拟环境 `.pilot-venv/`。在原目录更新时可继续使用已有文件，无需重复下载。若依赖文件有改动，在实验环境重新执行 `python -m pip install -r pilot/requirements.txt`。更新运行中的服务代码后，重启相应服务以加载新版。
 
-已下载模型和数据时，直接用下面两个终端运行。如果权重放在仓库外，在终端 A 设置 `MODEL_DIR` 指向两个模型目录的父目录。旧版服务仍占显存时，优先使用本节后面的共享模式，或先正常停掉自己的旧服务。
+两台服务器各自准备第 1 节的环境、权重和数据，使用相同的代码版本与实验参数。两台机器可以不同时间开跑，无需互通端口或共享磁盘。每台只启动本机一张 GPU 上的两个服务，均使用 127.0.0.1 的 8100 和 8101 端口。a、b 指实验分组，和物理卡号无关。
+
+**两台服务器各自的终端 1**。在 vLLM 环境和仓库根目录执行，权重在仓库外时先设置 MODEL_DIR。启动器默认使用唯一可见设备，未配置时用 0。若此前设置过双卡的 PILOT_GPUS 或 SHARED，请先清除。看到 `LOCAL GPU READY` 后保持运行。Ctrl+C 关闭本机两个服务。
+
+```bash
+unset PILOT_GPUS
+python -m pilot.dual serve-one
+```
+
+**两台服务器各自的终端 2**。在仓库根目录进入实验环境。
+
+```bash
+unset PYTHONPATH PYTHONHOME SHARED
+source .pilot-venv/bin/activate
+```
+
+| 机器 | 只在本机执行这一条 | 顺序 | 导出文件 |
+|---|---|---|---|
+| A | `bash pilot/run.sh quick runs/quick7 a` | Flat-GRPO 含结构验证 → Tree-Leaf | `runs/quick7/dev-a.json` |
+| B | `bash pilot/run.sh quick runs/quick7 b` | Tree-GRPO 含结构验证和采样对比 → Puppeteer | `runs/quick7/dev-b.json` |
+
+每个目录仅用于一次训练，请保留末尾的 a 或 b。日志为 `quick-a.log` 或 `quick-b.log`，终端也会显示进度。两边默认各方法训练 32 题，验证 32 题，开发评估 24 题，B 另用 8 题做采样对照。四条路径、最多五步、每次最多 1536 个生成 token。单个结构仍至少需要 20 道独立配对题。小样本只用于筛查。若需先离线验证，改用 `quick-smoke` 和新目录。
+
+**本地合并**。从两台机器分别下载 dev-a.json 和 dev-b.json，放入本地仓库的 runs/quick7 目录。只需这两个文件，Git 不同步 runs。合并使用装有 NumPy 的本地 Python 环境，不需要 GPU、模型或原始对话。
+
+```bash
+python -m pilot.merge compare runs/quick7/dev-a.json runs/quick7/dev-b.json > runs/quick7/dev-merged.json
+```
+
+合并校验配置、数据哈希、题号和种子。tree-v-flat、credit 和 tree-v-puppeteer 都按无记忆的同题结果做配对比较，summaries 中保留各方法的记忆实验、验证和采样报告。两台服务器的硬件与负载可能不同，跨机器优先比 token 和正确率。B 上的 tree/probe.json 在同一台机器比较三种采样方式。
+
+最终配置冻结后，A 运行 `bash pilot/run.sh quick-test runs/quick7 a`，B 运行 `bash pilot/run.sh quick-test runs/quick7 b`。将合并命令里的 dev 分别换为 math500 或 aime25。每台机器需保留各自的检查点和记忆库。
+
+### 可选配置，同一台服务器有两张卡时使用
+
+以下不带 a、b 参数的双卡命令只适用于同一台服务器。两台独立租用的机器使用上面的 serve-one 和分组命令。
 
 **终端 A，vLLM 环境**。在 Puppeteer 目录启动两套服务。先加载两张卡各自的编码器，再启动各自的智能体，看到 `BOTH GPUS READY` 后保持终端开启。Ctrl+C 关闭本次启动的四个服务。
 

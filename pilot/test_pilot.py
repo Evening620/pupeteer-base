@@ -9,9 +9,10 @@ from unittest.mock import patch
 import torch
 
 from .data import BASE, boxed, grade, read
-from .dual import configuration, endpoints
+from .dual import check_endpoints, configuration, devices, endpoints
 from .memory import fragments, register, run_path, validate_one
-from .report import compare
+from .merge import merge
+from .report import EVAL, compare
 from .runtime import Backend, State
 from .sampling import network, sample, update
 
@@ -178,6 +179,43 @@ class Tests(unittest.TestCase):
         self.assertEqual(result["ok"]["mean"], 0.5)
         with self.assertRaises(ValueError):
             compare(a, b[:1], ["ok"])
+
+    def test_independent_host(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(devices(True), ["0"])
+            self.assertEqual(devices(False), ["0", "1"])
+            os.environ["CUDA_VISIBLE_DEVICES"] = "4"
+            self.assertEqual(devices(True), ["4"])
+            with patch("pilot.dual.ready", return_value=True) as ready:
+                check_endpoints(single=True)
+                self.assertEqual(
+                    [args.args[0] for args in ready.call_args_list],
+                    ["http://127.0.0.1:8101/v1", "http://127.0.0.1:8100/v1"],
+                )
+
+    def test_two_host_reports(self):
+        def report(host, methods):
+            row = dict.fromkeys(EVAL, 0)
+            row.update(id="q", seed=7, protocol="equal")
+            return {
+                "host": host,
+                "split": "dev",
+                "settings": {"seed": 7},
+                "hashes": {"dev": "hash"},
+                "methods": {m: {"scores": [row.copy()]} for m in methods},
+            }
+
+        a = report("a", ("flat", "tree_leaf"))
+        b = report("b", ("tree", "puppeteer"))
+        b["methods"]["tree"]["scores"][0]["ok"] = 1
+        joined = merge(a, b)
+        for key in ("tree-v-flat", "credit", "tree-v-puppeteer"):
+            self.assertEqual(joined[key]["ok"]["mean"], 1)
+        for field, value in (("hashes", {}), ("settings", {"seed": 8}), ("split", "aime25")):
+            with self.assertRaises(ValueError):
+                merge(a, b | {field: value})
+        with self.assertRaises(ValueError):
+            merge(b, a)
 
     def test_dual_gpu_isolation(self):
         with patch.dict(os.environ, {}, clear=True):

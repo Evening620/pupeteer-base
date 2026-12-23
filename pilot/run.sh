@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 action=$1
 SECONDS=0
 root=${2:?specify run directory}
+host=${3:-}
 quick=0
 testing=0
 mock=()
@@ -15,13 +16,27 @@ case "$action" in
     quick) quick=1 ;;
     quick-smoke) quick=1; mock=(--mock) ;;
     quick-test) quick=1; testing=1 ;;
-    *) echo 'usage: bash pilot/run.sh smoke|dev|test|quick|quick-smoke|quick-test runs/NAME' >&2; exit 2 ;;
+    *) echo 'usage: bash pilot/run.sh smoke|dev|test|quick|quick-smoke|quick-test runs/NAME [a|b]' >&2; exit 2 ;;
 esac
 
+if [[ -n "$host" ]]; then
+    if [[ "$quick" != 1 || ( "$host" != a && "$host" != b ) || "${SHARED:-0}" == 1 ]]; then
+        echo "Use quick, quick-smoke or quick-test with host a or b and SHARED unset." >&2
+        exit 2
+    fi
+    if ((testing)) && [[ ! -f "$root/dev-$host.json" ]]; then
+        echo "Expected $root/dev-$host.json from the same host's quick run." >&2
+        exit 2
+    fi
+fi
 if ((quick)); then
     : "${TRAIN_N:=32}" "${VAL_N:=32}" "${DEV_N:=24}" "${PROBE_N:=8}" "${TOP:=1}" "${WORKERS:=2}"
     if [[ "$action" != quick-smoke && "${SHARED:-0}" != 1 ]]; then
-        python -m pilot.dual check
+        if [[ -n "$host" ]]; then
+            python -m pilot.dual check-one
+        else
+            python -m pilot.dual check
+        fi
     fi
 fi
 args=(--seed "${SEED:-7}" --depth "${DEPTH:-5}" --width "${WIDTH:-4}" --max-tokens "${MAX_TOKENS:-1536}"
@@ -75,7 +90,16 @@ run_lane() {
     done
 }
 
-if ((quick)); then
+if [[ -n "$host" ]]; then
+    # Both rentals use the first local endpoint pair. Neither contacts the other.
+    if [[ "$host" == a ]]; then methods=(flat tree_leaf); else methods=(tree puppeteer); fi
+    run_lane 0 "${methods[@]}" 2>&1 | tee "$root/$action-$host.log"
+    for split in "${splits[@]}"; do
+        python -m pilot.merge export "$root" "$host" "$split"
+    done
+    echo "$SECONDS" > "$root/$action-$host-seconds.txt"
+    exit 0
+elif ((quick)); then
     echo "Parallel logs in $root/lane{0,1}-$action.log"
     run_lane 0 flat tree_leaf > "$root/lane0-$action.log" 2>&1 &
     first=$!

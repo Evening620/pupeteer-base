@@ -1,4 +1,4 @@
-"""Service launcher for two independent GPUs. Uses only the Python standard library."""
+"""Start one local model pair or two pairs on the same host."""
 
 import argparse
 import json
@@ -48,15 +48,22 @@ def configuration(lane, gpu, kind):
     return cmd, env
 
 
-def serve():
-    gpus = os.getenv("PILOT_GPUS", os.getenv("CUDA_VISIBLE_DEVICES", "0,1")).split(",")
+def devices(single):
+    default = "0" if single else "0,1"
+    gpus = os.getenv("PILOT_GPUS", os.getenv("CUDA_VISIBLE_DEVICES", default)).split(",")
     gpus = [g.strip() for g in gpus]
-    if len(gpus) != 2 or len(set(gpus)) != 2 or not all(gpus):
-        raise SystemExit("Set PILOT_GPUS to two distinct visible devices, e.g. 0,1")
+    count = 1 if single else 2
+    if len(gpus) != count or len(set(gpus)) != count or not all(gpus):
+        raise SystemExit(f"Set PILOT_GPUS to {count} visible device(s), e.g. {default}")
+    return gpus
+
+
+def serve(single=False):
+    gpus = devices(single)
     fractions = [float(os.getenv("EMBED_MEM", ".55")), float(os.getenv("AGENT_MEM", ".35"))]
     if not min(fractions) > 0 or sum(fractions) >= 1:
         raise SystemExit("Require positive EMBED_MEM and AGENT_MEM with sum below 1")
-    for lane in range(2):
+    for lane in range(len(gpus)):
         for kind in MODELS:
             with socket.socket() as s:
                 s.bind(("127.0.0.1", port(lane, kind)))
@@ -74,7 +81,7 @@ def serve():
 
     signal.signal(signal.SIGTERM, interrupt)
     try:
-        # Start both encoders first so each engine profiles memory on a stable GPU.
+        # Finish encoder startup before profiling the agent on the same device.
         for kind, model in MODELS.items():
             for lane, gpu in enumerate(gpus):
                 cmd, env = configuration(lane, gpu, kind)
@@ -84,14 +91,15 @@ def serve():
                     (subprocess.Popen(cmd, env=env, cwd=ROOT, start_new_session=True), label)
                 )
             deadline = time.monotonic() + int(os.getenv("STARTUP_TIMEOUT", "900"))
-            while not all(ready(endpoints(i)[kind.upper() + "_URL"], model) for i in range(2)):
+            while not all(
+                ready(endpoints(i)[kind.upper() + "_URL"], model) for i in range(len(gpus))
+            ):
                 check()
                 if time.monotonic() > deadline:
                     raise SystemExit(f"{kind} startup timeout")
                 time.sleep(2)
-        print(
-            "BOTH GPUS READY. Keep this terminal open. Ctrl+C stops the four services.", flush=True
-        )
+        message = "LOCAL GPU READY" if single else "BOTH GPUS READY"
+        print(f"{message}. Keep this terminal open. Ctrl+C stops these services.", flush=True)
         while True:
             check()
             time.sleep(2)
@@ -111,25 +119,26 @@ def serve():
                 proc.wait()
 
 
-def check_endpoints():
-    for lane in range(2):
+def check_endpoints(single=False):
+    for lane in range(1 if single else 2):
         for kind, model in MODELS.items():
             key = kind.upper() + "_URL"
             url = endpoints(lane)[key]
             if not ready(url, model):
-                raise SystemExit(f"Missing {model} at {url}. Wait for BOTH GPUS READY.")
+                raise SystemExit(f"Missing {model} at {url}. Check local vLLM startup.")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["serve", "check", "urls"])
+    parser.add_argument("command", choices=["serve", "serve-one", "check", "check-one", "urls"])
     parser.add_argument("lane", type=int, choices=[0, 1], nargs="?")
     cfg = parser.parse_args()
-    if cfg.command == "serve":
-        serve()
-    elif cfg.command == "check":
-        check_endpoints()
+    if cfg.command in ("serve", "serve-one"):
+        serve(single=cfg.command == "serve-one")
+    elif cfg.command in ("check", "check-one"):
+        check_endpoints(single=cfg.command == "check-one")
     elif cfg.lane is not None:
-        print(*endpoints(cfg.lane).values())
+        urls = endpoints(cfg.lane)
+        print(urls["EMBED_URL"], urls["AGENT_URL"])
     else:
         parser.error("urls needs lane 0 or 1")
