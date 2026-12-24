@@ -1,1 +1,1 @@
-"""MATH-500 to AIME 2025 router comparison."""
+"""AIME 2024 to AIME 2025 router comparison."""

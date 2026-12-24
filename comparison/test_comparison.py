@@ -39,18 +39,50 @@ class Comparison(unittest.TestCase):
 
     def test_splits(self):
         train, test = datasets(2025)
-        self.assertEqual((len(train), len(test)), (100, 30))
+        self.assertEqual((len(train), len(test)), (30, 30))
         self.assertEqual(train, datasets(2025)[0])
-        self.assertTrue(all(r["id"].startswith("math500-") for r in train))
-        self.assertEqual(len({r["hash"] for r in train + test}), 130)
-        self.assertTrue(all(correct(r["answer"], r["answer"], True) for r in test))
+        self.assertEqual(
+            {r["id"] for r in train},
+            {f"aime24-{paper}-{n:02d}" for paper in ("I", "II") for n in range(1, 16)},
+        )
+        self.assertEqual({r["id"] for r in test}, {f"aime25-{i}" for i in range(30)})
+        self.assertEqual({r["id"]: r["answer"] for r in train}["aime24-I-01"], "204")
+        shuffled, other_test = datasets(1)
+        self.assertNotEqual(train, shuffled)
+        self.assertCountEqual(train, shuffled)
+        self.assertEqual(test, other_test)
+        self.assertEqual(len({r["hash"] for r in train + test}), 60)
+        self.assertTrue(all(correct(r["answer"], r["answer"]) for r in train + test))
 
     def test_grading(self):
-        self.assertTrue(correct("003", "3", True))
-        self.assertFalse(correct("3.0", "3", True))
-        self.assertFalse(correct("", "0", True))
-        self.assertTrue(correct("0.5", r"\frac{1}{2}"))
-        self.assertTrue(correct(r"71\%", "71", problem="What percent?"))
+        self.assertTrue(correct("003", "3"))
+        self.assertTrue(correct("000", "0"))
+        for value in ("3.0", "1000", "-1", "", "3/1", "0003"):
+            self.assertFalse(correct(value, "3"))
+        self.assertFalse(correct("", "0"))
+
+    def test_training_uses_aime_rules(self):
+        row = {"id": "aime24-I-01", "problem": "1 + 2", "answer": "3"}
+
+        def call(state, role, rng):
+            self.assertTrue(state.aime)
+            self.assertIn("999", state.context())
+            self.backend.usage.update(calls=1, completion=1)
+            return state.after(role, r"\boxed{3.0}"), 1
+
+        optimizer = torch.optim.Adam(self.net.parameters())
+        with patch.object(self.backend, "call", side_effect=call):
+            record = run_question(
+                self.net,
+                optimizer,
+                self.backend,
+                row,
+                "tree_grpo",
+                replace(self.cfg, budget=3),
+                True,
+            )
+        self.assertEqual(record["prediction"], "")
+        self.assertFalse(record["any_correct"])
 
     def test_tool_isolation(self):
         s = Branch("1 + 2")
@@ -128,7 +160,7 @@ class Comparison(unittest.TestCase):
             for budget in range(2, 33):
                 cfg = replace(self.cfg, budget=budget, depth=8)
                 edges, leaves, _states, decisions, usage = rollout(
-                    self.net, self.backend, "1 + 2", False, method, budget, cfg
+                    self.net, self.backend, "1 + 2", method, budget, cfg
                 )
                 self.assertLessEqual(usage["calls"], budget)
                 self.assertEqual(

@@ -20,7 +20,7 @@ from pilot import dual
 from pilot.runtime import SKYWORK
 
 from .agents import ACTIONS, ONLINE, OfflineBackend
-from .data import datasets
+from .data import SOURCES, TEST, TRAIN, datasets
 from .rollout import METHODS, network, run_question
 
 
@@ -181,6 +181,7 @@ def phase(folder, method, backend, cfg, rows, train):
             if record["id"] != row["id"]:
                 raise ValueError(f"Mismatched log {path}")
         else:
+            print(f"[开始] {method} {name} {i + 1}/{len(rows)} {row['id']}", flush=True)
             begin = time.monotonic()
             record = run_question(net, opt, backend, row, method, cfg, train)
             record["seconds"] = time.monotonic() - begin
@@ -225,9 +226,14 @@ def experiment(run, cfg, mode):
         ]
         train, test = toy[:10], toy[10:]
     else:
+        print(f"[数据] 校验 {TRAIN} 训练集和 {TEST} 测试集", flush=True)
         train, test = datasets(cfg.data_seed)
         if mode == "smoke":
             train, test = train[:2], []
+    print(
+        f"[{mode}] 训练 {len(train)} 题，测试 {len(test)} 题，输出目录 {run}",
+        flush=True,
+    )
     backend, meta = backend_for(cfg, mock)
     files = sorted(Path(__file__).parent.glob("*.py")) + [
         Path(p)
@@ -254,7 +260,14 @@ def experiment(run, cfg, mode):
         "python": sys.version,
         "torch": str(torch.__version__),
         "monty": version("pydantic-monty"),
-        "grader": version("math-verify"),
+        "grader": "aime-integer-0-999",
+        "datasets": {}
+        if mock
+        else {
+            name: {"repository": SOURCES[key][0], "sha256": SOURCES[key][2]}
+            for name, key in (("train", TRAIN), ("test", TEST))
+            if name == "train" or test
+        },
         "code_sha256": hashlib.sha256(
             b"".join(f.read_bytes() for f in files)
         ).hexdigest(),
@@ -315,7 +328,7 @@ def main():
         )
     args = vars(parser.parse_args())
     mode = args.pop("mode")
-    run = args.pop("run") or Path(f"runs/compare-{mode}-{args['seed']}")
+    run = args.pop("run") or Path(f"runs/aime24-aime25-{mode}-{args['seed']}")
     cfg = Config(**args)
     if not (
         2 <= cfg.budget <= 32

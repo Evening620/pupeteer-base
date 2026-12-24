@@ -20,7 +20,11 @@ export CUDA_VISIBLE_DEVICES="$PILOT_GPUS"
 export EMBED_MEM="${EMBED_MEM:-0.55}" AGENT_MEM="${AGENT_MEM:-0.35}" CONTEXT="${CONTEXT:-10240}"
 export HF_HUB_OFFLINE=1 PYTHONUNBUFFERED=1
 export NO_PROXY="127.0.0.1,localhost,${NO_PROXY:-}" no_proxy="127.0.0.1,localhost,${no_proxy:-}"
-[[ -r "$VLLM_VENV/bin/activate" ]] || { echo "找不到 $VLLM_VENV/bin/activate" >&2; exit 2; }
+if [[ ! -r "$VLLM_VENV/bin/activate" || ! -x "$VLLM_VENV/bin/vllm" ]]; then
+    echo "vLLM 环境尚未安装完整：$VLLM_VENV" >&2
+    echo "请检查 bash 00_setup.sh 的首个报错。可用 bash 00_setup.sh vllm 单独安装推理环境。" >&2
+    exit 2
+fi
 source "$VLLM_VENV/bin/activate"
 echo "[服务] $(command -v python)  GPU $PILOT_GPUS"
 exec "$VLLM_VENV/bin/python" -u - "$@" <<'PY'

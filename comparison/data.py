@@ -1,27 +1,43 @@
-"""Use only MATH-500 and AIME25. Never read MATH-lighteval or pilot dev splits."""
+"""Pinned AIME 2024 training and AIME 2025 evaluation data."""
 
 import hashlib
 import random
 import re
 import subprocess
-from functools import lru_cache
 
-from pilot.data import BASE, FILES, grade, read
+from pilot.data import BASE, FILES, boxed, read
 
-# Also accept exactly the canonical pilot exports if raw files are no longer present.
-EXPORTS = {
-    "math500": "4594b3c064991e94a9661edd0c457da82cdd7e25386f836494635e0ce3894f80",
-    "aime25": "0b92bf3308f0b9af78d53c8569fe19b984eaf3137ee2e613f10cb76bc390a1dd",
+TRAIN = "aime24"
+TEST = "aime25"
+SOURCES = {
+    TRAIN: (
+        "math-ai/aime24",
+        "test-00000-of-00001.parquet",
+        "2602156eb2a0ab64393dc46617a3bfee3451ae3c985a7ea6ac2b55436e094a38",
+    ),
+    TEST: (FILES["aime25.jsonl"][0], *FILES["aime25.jsonl"][2:]),
 }
+# Accept the existing pilot export without re-downloading the 2025 split.
+EXPORT_25 = "0b92bf3308f0b9af78d53c8569fe19b984eaf3137ee2e613f10cb76bc390a1dd"
 
 
-def load_split(name, download=False):
-    file = name + ".jsonl"
-    repo, _, remote, checksum = FILES[file]
-    raw = BASE / "raw" / file
+def integer(answer):
+    return str(int(answer)) if re.fullmatch("[0-9]{1,3}", answer) else ""
+
+
+def correct(answer, gold):
+    return bool(integer(answer)) and integer(answer) == integer(gold)
+
+
+def source_file(name, download):
+    repo, remote, checksum = SOURCES[name]
     ms = BASE / "ms" / name / remote
-    exported = BASE / "data" / file
-    if download and not any(p.exists() for p in (raw, ms, exported)):
+    raw = BASE / "raw" / (name + ms.suffix)
+    candidates = [(raw, checksum), (ms, checksum)]
+    if name == TEST:
+        candidates.append((BASE / "data" / "aime25.jsonl", EXPORT_25))
+    if download and not any(p.exists() for p, _ in candidates):
+        print(f"Downloading {repo}/{remote}", flush=True)
         subprocess.run(
             [
                 "modelscope",
@@ -35,59 +51,61 @@ def load_split(name, download=False):
             ],
             check=True,
         )
-    for path, digest in [(raw, checksum), (ms, checksum), (exported, EXPORTS[name])]:
-        if path.exists() and hashlib.sha256(path.read_bytes()).hexdigest() == digest:
-            break
+    for path, digest in candidates:
+        if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == digest:
+            return path
+    raise ValueError(
+        f"{name} missing or checksum mismatch. Check {raw} or {ms}, then run bash 00_setup.sh client"
+    )
+
+
+def load_split(name, download=False):
+    path = source_file(name, download)
+    if name == TRAIN:
+        import pyarrow.parquet as pq
+
+        records = (
+            pq.ParquetFile(path)
+            .read(columns=["problem", "solution", "url"])
+            .to_pylist()
+        )
     else:
-        raise ValueError(
-            f"{file} missing or checksum mismatch. Check {raw}, {ms} or {exported}"
-        )
+        records = read(path)
     rows = []
-    for i, r in enumerate(read(path)):
+    for i, r in enumerate(records):
         problem = r["problem"].strip()
+        if name == TRAIN:
+            # Rows in the source file are sorted lexicographically (1,10,11,...).
+            match = re.search(r"/2024_AIME_(II?)_Problems/Problem_(\d+)$", r["url"])
+            if not match:
+                raise ValueError(f"Unexpected AIME24 source at row {i}")
+            qid = f"aime24-{match[1]}-{int(match[2]):02d}"
+            answer = integer(boxed(r["solution"]))
+        else:
+            qid = f"aime25-{i}"
+            answer = integer(str(r["answer"]).strip())
+        if not problem or not answer:
+            raise ValueError(f"Invalid problem or integer label for {qid}")
         uid = hashlib.sha256("".join(problem.split()).encode()).hexdigest()
-        rows.append(
-            {
-                "id": f"{name}-{i}",
-                "problem": problem,
-                "hash": uid,
-                "answer": str(r["answer"]).strip(),
-            }
-        )
-    if len(rows) != {"aime25": 30, "math500": 500}[name] or not all(
-        r["answer"] and r["problem"] for r in rows
-    ):
-        raise ValueError(name)
+        rows.append({"id": qid, "problem": problem, "hash": uid, "answer": answer})
+    if len(rows) != 30:
+        raise ValueError(f"Expected 30 problems in {name}")
+    if name == TRAIN and {r["id"] for r in rows} != {
+        f"aime24-{paper}-{i:02d}" for paper in ("I", "II") for i in range(1, 16)
+    }:
+        raise ValueError("Expected all 15 problems from each AIME 2024 paper")
     return rows
 
 
 def datasets(seed, download=False):
-    math, aime = (load_split(n, download) for n in EXPORTS)
-    if len({r["hash"] for r in math + aime}) != 530:
-        raise ValueError("Duplicate problem across source files")
-    return random.Random(seed).sample(math, 100), aime
-
-
-def integer(answer):
-    return str(int(answer)) if re.fullmatch("[0-9]{1,3}", answer) else ""
-
-
-@lru_cache(maxsize=16384)
-def correct(answer, gold, aime=False, problem=""):
-    if aime:
-        return integer(answer) == str(int(gold))
-    if not answer or len(answer) > 1024:
-        return False
-
-    # A percentage requested as a number may be boxed with a trailing percent unit.
-    def plain(s):
-        return re.sub(r"\s*\\?%$", "", s.strip())
-
-    if "percent" in problem.lower() and plain(answer) == plain(gold):
-        return True
-    return grade(answer, gold)
+    train = load_split(TRAIN, download)
+    test = load_split(TEST, download)
+    if len({r["hash"] for r in train + test}) != 60:
+        raise ValueError("Duplicate problem within or across AIME splits")
+    random.Random(seed).shuffle(train)
+    return train, test
 
 
 if __name__ == "__main__":
     train, test = datasets(2025, download=True)
-    print("Verified MATH-500 sample", len(train), "AIME25", len(test))
+    print("Verified AIME24 train", len(train), "AIME25 test", len(test))

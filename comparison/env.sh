@@ -15,7 +15,7 @@ comparison_python() {
     elif [[ -x "$PWD/.comparison-venv/bin/python" ]]; then
         EXP_PYTHON="$PWD/.comparison-venv/bin/python"
     elif [[ -r "$CONDA_BASE/etc/profile.d/conda.sh" ]] &&
-         "$CONDA_BASE/bin/python" -c 'import torch,math_verify,modelscope' >/dev/null 2>&1; then
+         "$CONDA_BASE/bin/python" -c 'import torch,modelscope' >/dev/null 2>&1; then
         source "$CONDA_BASE/etc/profile.d/conda.sh"
         conda activate base
         EXP_PYTHON="$CONDA_BASE/bin/python"

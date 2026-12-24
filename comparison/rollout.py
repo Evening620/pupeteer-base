@@ -71,17 +71,13 @@ def auxiliary(edge, nxt, gold, cfg):
         edge.role == "critique"
         and nxt.verdict == "FAIL"
         and s.answer
-        and not correct(s.answer, gold, problem=s.problem)
+        and not correct(s.answer, gold)
     ):
         return "detected", cfg.detect
     if edge.role in SOLVE and nxt.answer:
         if s.malformed:
             return "reformatted", cfg.recover
-        if (
-            s.answer
-            and not correct(s.answer, gold, problem=s.problem)
-            and correct(nxt.answer, gold, problem=s.problem)
-        ):
+        if s.answer and not correct(s.answer, gold) and correct(nxt.answer, gold):
             return "corrected", cfg.fix
     return "", 0.0
 
@@ -125,12 +121,12 @@ def credit(edges, leaves, method):
 
 
 @torch.no_grad()
-def rollout(net, backend, problem, aime, method, rng, cfg):
+def rollout(net, backend, problem, method, rng, cfg):
     """No label enters the sampler, tools, stop rules, or vote."""
     before = backend.usage.copy()
     base = method == "puppeteer"
     remaining = cfg.budget
-    frontier = [(Branch(problem, aime), [], 0)]
+    frontier = [(Branch(problem, aime=True), [], 0)]
     edges, leaves, decisions, states = [], [], [], []
     for depth in range(cfg.depth):
         if not frontier:
@@ -217,14 +213,14 @@ def rollout(net, backend, problem, aime, method, rng, cfg):
 def run_question(net, optimizer, backend, row, method, cfg, train):
     rng = seed(cfg.seed, row["id"], "train" if train else "test")
     edges, leaves, states, decisions, usage = rollout(
-        net, backend, row["problem"], not train, method, rng, cfg
+        net, backend, row["problem"], method, rng, cfg
     )
     # Plurality among valid submissions. Ties break by first leaf in traversal order.
     votes = Counter(l["answer"] for l in leaves if l["answer"])
     prediction = votes.most_common(1)[0][0] if votes else ""
     gold = row["answer"]
     for leaf in leaves:
-        leaf["ok"] = int(correct(leaf["answer"], gold, not train, row["problem"]))
+        leaf["ok"] = int(correct(leaf["answer"], gold))
         leaf["reward"] = leaf["ok"] * (
             1 - cfg.penalty * min(1, leaf["tokens"] / cfg.scale)
         )
@@ -265,7 +261,7 @@ def run_question(net, optimizer, backend, row, method, cfg, train):
     return dict(
         id=row["id"],
         prediction=prediction,
-        ok=int(correct(prediction, gold, not train, row["problem"])),
+        ok=int(correct(prediction, gold)),
         any_correct=max(l["ok"] for l in leaves),
         usage=dict(usage),
         agent_tokens=tokens,
