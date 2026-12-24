@@ -1,4 +1,4 @@
-> **Puppeteer 与 Tree-GRPO 正式对比**　[AIME24 训练 30 题、AIME25 测试 30 题、双终端运行指南](comparison/README.md)
+> **Puppeteer 与 Tree-GRPO 四组对比及路由坍缩诊断**　[AIME24 训练 30 题、AIME25 测试 30 题、双终端运行指南](comparison/README.md)
 
 > **数学路由预实验**　[中文运行指南、ModelScope 下载和对照实验](pilot/README.md)
 

@@ -9,7 +9,7 @@ import os
 import sys
 import time
 from collections import Counter, defaultdict
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from importlib.metadata import version
 from pathlib import Path
 from statistics import mean
@@ -22,6 +22,15 @@ from pilot.runtime import SKYWORK
 from .agents import ACTIONS, ONLINE, OfflineBackend
 from .data import SOURCES, TEST, TRAIN, datasets
 from .rollout import METHODS, network, run_question
+from .routing import WINDOW, csv_row, flat_metrics, routing_stats, write_csv
+
+# Each pair is (reference, candidate). Positive savings mean the candidate used fewer tokens.
+PAIRS = (
+    ("puppeteer", "tree_grpo"),
+    ("puppeteer_stable", "tree_grpo_stable"),
+    ("puppeteer", "puppeteer_stable"),
+    ("tree_grpo", "tree_grpo_stable"),
+)
 
 
 @dataclass(frozen=True)
@@ -37,11 +46,32 @@ class Config:
     fix: float = 0.20
     lr: float = 0.0001
     entropy: float = 0.01
+    stable_lr: float = 0.00001
+    stable_entropy: float = 0.05
     epochs: int = 2
     scale: int = 24000
     penalty: float = 0.1
     max_tokens: int = 3072
     workers: int = 2
+
+
+def method_config(cfg, method):
+    if METHODS[method][1]:
+        return replace(cfg, lr=cfg.stable_lr, entropy=cfg.stable_entropy)
+    return cfg
+
+
+def method_metadata(cfg, method):
+    effective = method_config(cfg, method)
+    algorithm, stable = METHODS[method]
+    return {
+        "algorithm": algorithm,
+        "input_norm": "LayerNorm(affine=False)" if stable else "identity",
+        "lr": effective.lr,
+        "entropy": effective.entropy,
+        "clip_grad_norm": 1.0,
+        "optimizer_steps_per_question": 1 if algorithm == "puppeteer" else cfg.epochs,
+    }
 
 
 def write(path, data):
@@ -116,6 +146,8 @@ def summarize(rows):
     logical = sum(r["logical_tokens"] for r in rows)
     return {
         "n": len(rows),
+        "routing": routing_stats(rows),
+        "last5_routing": routing_stats(rows[-WINDOW:]),
         "correct": sum(r["ok"] for r in rows),
         "accuracy": mean(r["ok"] for r in rows),
         "any_correct_rate": mean(r["any_correct"] for r in rows),
@@ -143,14 +175,11 @@ def paired(left, right):
     n = wins + losses
     p = min(1.0, 2 * sum(math.comb(n, i) for i in range(min(wins, losses) + 1)) / 2**n)
     return {
-        "tree_wins": wins,
-        "puppeteer_wins": losses,
+        "candidate_wins": wins,
+        "reference_wins": losses,
         "ties": delta.count(0),
         "accuracy_delta": mean(delta),
         "exact_mcnemar_p": p,
-        "agent_token_saving": 1
-        - sum(r["agent_tokens"] for r in right)
-        / max(1, sum(r["agent_tokens"] for r in left)),
         "differences": {r["id"]: d for r, d in zip(right, delta) if d},
     }
 
@@ -159,7 +188,12 @@ def phase(folder, method, backend, cfg, rows, train):
     name = "train" if train else "aime25"
     logs = folder / name
     logs.mkdir(parents=True, exist_ok=True)
-    net = network(backend.dim, cfg.seed)
+    cfg = method_config(cfg, method)
+    net = network(backend.dim, cfg.seed, method)
+    print(
+        f"[阶段] {method} {name} lr={cfg.lr:g} entropy_coef={cfg.entropy:g} norm={net.input_norm}",
+        flush=True,
+    )
     opt = torch.optim.Adam(net.parameters(), lr=cfg.lr) if train else None
     checkpoint = folder / "checkpoint.pt"
     start = 0
@@ -173,10 +207,11 @@ def phase(folder, method, backend, cfg, rows, train):
             torch.load(folder / "router.pt", map_location="cpu", weights_only=True)
         )
         net.eval().requires_grad_(False)
-    results = []
+    results, table = [], []
     for i, row in enumerate(rows):
         path = logs / f"{i:03d}.json"
-        if i < start or (not train and path.exists()):
+        resumed = i < start or (not train and path.exists())
+        if resumed:
             record = json.loads(path.read_text())
             if record["id"] != row["id"]:
                 raise ValueError(f"Mismatched log {path}")
@@ -197,13 +232,24 @@ def phase(folder, method, backend, cfg, rows, train):
                     temp,
                 )
                 temp.replace(checkpoint)
+        results.append(record)
+        window = routing_stats(results[-WINDOW:])
+        table.append(csv_row(method, name, i + 1, record, window))
+        if not resumed or i + 1 == len(rows):
+            write_csv(folder / f"{name}-routing.csv", table)
+        if not resumed:
+            stats = record["routing"]
             print(
                 f"{method} {name} {i + 1}/{len(rows)} {row['id']} calls={record['usage']['calls']} "
                 f"leaves={len(record['leaves'])} tokens={record['agent_tokens']} ok={record['ok']} "
+                f"H={stats['mean_entropy']:.5f} pmax={stats['mean_pmax']:.5f} "
+                f"root_H={stats['root_entropy']:.5f} root_pmax={stats['root_pmax']:.5f} "
+                f"top={stats['dominant_agent']}({stats['dominant_agent_share']:.1%}) "
+                f"paths={stats['unique_paths']}/{stats['leaves']} "
+                f"last5_paths={window['unique_paths']} last5_top_share={window['dominant_path_share']:.1%} "
                 f"{record['seconds']:.1f}s",
                 flush=True,
             )
-        results.append(record)
     if train:
         temp = folder / "router.tmp"
         torch.save(net.state_dict(), temp)
@@ -248,6 +294,7 @@ def experiment(run, cfg, mode):
     conf = {
         "mode": mode,
         "config": asdict(cfg),
+        "methods": {method: method_metadata(cfg, method) for method in METHODS},
         "actions": list(ACTIONS),
         "masked": sorted(ONLINE),
         "memory": False,
@@ -288,32 +335,61 @@ def experiment(run, cfg, mode):
         write(manifest, conf)
     if not (run / "service.json").exists():
         write(run / "service.json", meta)
-    report = {"mode": mode}
+    report = {"mode": mode, "methods": conf["methods"]}
+    overview = []
     for name, rows in [("train", train), ("aime25", test)]:
         if not rows:
             continue
-        results = {
-            method: phase(run / method, method, backend, cfg, rows, name == "train")
-            for method in METHODS
-        }
-        report[name] = {key: summarize(v) for key, v in results.items()}
-        base, tree = (report[name][m] for m in METHODS)
-        report[name]["cost"] = {
-            "agent_token_saving": 1
-            - tree["agent_tokens"] / max(1, base["agent_tokens"]),
-            "encoder_token_saving": 1
-            - tree["usage"]["encoder_tokens"] / max(1, base["usage"]["encoder_tokens"]),
-            "calls_delta": tree["usage"]["calls"] - base["usage"]["calls"],
-        }
-        if name == "aime25":
-            report[name]["paired"] = paired(*results.values())
+        results = {}
+        stage = report[name] = {}
+        for method in METHODS:
+            results[method] = phase(
+                run / method, method, backend, cfg, rows, name == "train"
+            )
+            summary = stage[method] = summarize(results[method])
+            overview.append(
+                {
+                    "split": name,
+                    "method": method,
+                    **conf["methods"][method],
+                    "correct": summary["correct"],
+                    "n": summary["n"],
+                    "accuracy": summary["accuracy"],
+                    "mean_calls": summary["mean_calls"],
+                    "agent_tokens": summary["agent_tokens"],
+                    **flat_metrics(summary["routing"]),
+                    "last5_entropy": summary["last5_routing"]["mean_entropy"],
+                    "last5_pmax": summary["last5_routing"]["mean_pmax"],
+                    "last5_unique_paths": summary["last5_routing"]["unique_paths"],
+                    "last5_dominant_path_share": summary["last5_routing"][
+                        "dominant_path_share"
+                    ],
+                }
+            )
+            write_csv(run / "comparison.csv", overview)
+            write(run / "comparison.json", report)
+        pairs = stage["comparisons"] = {}
+        for reference, candidate in PAIRS:
+            left, right = stage[reference], stage[candidate]
+            pair = pairs[f"{candidate}_vs_{reference}"] = {
+                "reference": reference,
+                "candidate": candidate,
+                "agent_token_saving": 1
+                - right["agent_tokens"] / max(1, left["agent_tokens"]),
+                "encoder_token_saving": 1
+                - right["usage"]["encoder_tokens"]
+                / max(1, left["usage"]["encoder_tokens"]),
+                "calls_delta": right["usage"]["calls"] - left["usage"]["calls"],
+            }
+            if name == "aime25":
+                pair.update(paired(results[reference], results[candidate]))
         write(run / "comparison.json", report)
-    print("Result:", run / "comparison.json")
+    print("Result:", run / "comparison.json", run / "comparison.csv")
     if test:
         for m in METHODS:
             s = report["aime25"][m]
             print(m, s["correct"], "/", s["n"], "tokens", s["agent_tokens"])
-        print(report["aime25"]["paired"])
+        print(report["aime25"]["comparisons"])
 
 
 def main():
@@ -328,15 +404,18 @@ def main():
         )
     args = vars(parser.parse_args())
     mode = args.pop("mode")
-    run = args.pop("run") or Path(f"runs/aime24-aime25-{mode}-{args['seed']}")
+    run = args.pop("run") or Path(f"runs/aime4-{mode}-{args['seed']}")
     cfg = Config(**args)
     if not (
         2 <= cfg.budget <= 32
         and 2 <= cfg.depth <= 32
         and 0 < cfg.low < cfg.high <= 1
-        and min(cfg.lr, cfg.scale, cfg.max_tokens, cfg.workers, cfg.epochs) > 0
+        and min(
+            cfg.lr, cfg.scale, cfg.max_tokens, cfg.workers, cfg.epochs, cfg.stable_lr
+        )
+        > 0
         and 0 <= cfg.penalty < 1
-        and min(cfg.entropy, cfg.recover, cfg.detect, cfg.fix) >= 0
+        and min(cfg.entropy, cfg.stable_entropy, cfg.recover, cfg.detect, cfg.fix) >= 0
     ):
         parser.error(
             "Check budget (2–32), depth, entropy thresholds and positive hyperparameters"

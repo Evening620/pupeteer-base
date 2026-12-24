@@ -17,13 +17,34 @@ from puppeteer.inference.policy.policy_core import (
 
 from .agents import ACTIONS, ONLINE, SOLVE, Branch
 from .data import correct
+from .routing import routing_stats
 
-METHODS = ("puppeteer", "tree_grpo")
+# One dispatch table controls sampling, credit assignment and the optimization objective.
+METHODS = {
+    "puppeteer": ("puppeteer", False),
+    "puppeteer_stable": ("puppeteer", True),
+    "tree_grpo": ("tree_grpo", False),
+    "tree_grpo_stable": ("tree_grpo", True),
+}
 
 
-def network(dim, init_seed):
+class Router(MLP_PolicyNetwork):
+    def __init__(self, dim, stable):
+        super().__init__(dim, len(ACTIONS))
+        # No new parameters. All four arms start with identical MLP weights.
+        self.input_norm = (
+            torch.nn.LayerNorm(dim, elementwise_affine=False)
+            if stable
+            else torch.nn.Identity()
+        )
+
+    def forward(self, x):
+        return super().forward(self.input_norm(x))
+
+
+def network(dim, init_seed, method="puppeteer"):
     torch.manual_seed(init_seed)
-    return MLP_PolicyNetwork(dim, len(ACTIONS))
+    return Router(dim, METHODS[method][1])
 
 
 @dataclass
@@ -39,11 +60,14 @@ class Step(Edge):
         return ACTIONS[self.a]
 
 
-def entropy(p):
+def entropy(p, legal_count=None):
     positive = p[p > 0].double()
     if len(positive) < 2:
         return 0.0
-    return min(1.0, float(-(positive * positive.log()).sum()) / log(len(positive)))
+    return min(
+        1.0,
+        float(-(positive * positive.log()).sum()) / log(legal_count or len(positive)),
+    )
 
 
 def width(h, cfg):
@@ -92,7 +116,7 @@ def credit(edges, leaves, method):
     for i in reversed(range(len(edges))):
         if i in children:
             edges[i].value = mean(edges[j].value for j in children[i])
-    if method == "puppeteer":
+    if METHODS[method][0] == "puppeteer":
         for leaf in leaves:
             trajectory = [{"reward": 0.0} for _ in leaf["path"]]
             trajectory[-1]["reward"] = leaf["reward"]
@@ -124,7 +148,7 @@ def credit(edges, leaves, method):
 def rollout(net, backend, problem, method, rng, cfg):
     """No label enters the sampler, tools, stop rules, or vote."""
     before = backend.usage.copy()
-    base = method == "puppeteer"
+    base = METHODS[method][0] == "puppeteer"
     remaining = cfg.budget
     frontier = [(Branch(problem, aime=True), [], 0)]
     edges, leaves, decisions, states = [], [], [], []
@@ -150,7 +174,7 @@ def rollout(net, backend, problem, method, rng, cfg):
             legal = state.legal(final)
             mask = torch.tensor([a in legal for a in ACTIONS])
             p = masked(net, x[None], mask)[0]
-            nodes.append((entropy(p), state, path, cost, x, mask, p))
+            nodes.append((entropy(p, len(legal)), state, path, cost, x, mask, p))
         if not base:
             nodes.sort(key=lambda t: -t[0])
         pending, requests = [], []
@@ -165,6 +189,12 @@ def rollout(net, backend, problem, method, rng, cfg):
                 {
                     "parent": parent,
                     "entropy": h,
+                    "entropy_nats": h * log(int(mask.sum())),
+                    "legal_count": int(mask.sum()),
+                    "pmax": float(p.max()),
+                    "top_action": ACTIONS[int(p.argmax())],
+                    "selected": [ACTIONS[a] for a in ids],
+                    "feature_norm": float(x.norm()),
                     "prob": p.tolist(),
                     "wanted": wanted,
                     "actual": len(ids),
@@ -226,11 +256,11 @@ def run_question(net, optimizer, backend, row, method, cfg, train):
         )
     metrics = {}
     if train:
-        if method == "tree_grpo":
+        if METHODS[method][0] == "tree_grpo":
             for e, s in zip(edges, states, strict=True):
                 e.event, e.bonus = auxiliary(e, s, gold, cfg)
         credit(edges, leaves, method)
-        metrics = update(net, optimizer, edges, method, cfg)
+        metrics = update(net, optimizer, edges, METHODS[method][0], cfg)
     tokens = usage["prompt"] + usage["completion"]
     logical = sum(l["tokens"] for l in leaves)
     log_edges = [
@@ -258,7 +288,7 @@ def run_question(net, optimizer, backend, row, method, cfg, train):
         )
         for e, s in zip(edges, states, strict=True)
     ]
-    return dict(
+    record = dict(
         id=row["id"],
         prediction=prediction,
         ok=int(correct(prediction, gold)),
@@ -271,3 +301,5 @@ def run_question(net, optimizer, backend, row, method, cfg, train):
         leaves=leaves,
         **metrics,
     )
+    record["routing"] = routing_stats([record])
+    return record

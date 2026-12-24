@@ -1,7 +1,10 @@
+import csv
+import io
 import json
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,7 +14,7 @@ import torch
 
 from pilot.runtime import SKYWORK
 
-from .__main__ import Config, paired, phase
+from .__main__ import Config, experiment, method_config, paired, phase
 from .agents import ACTIONS, ONLINE, Branch, OfflineBackend, run_tool
 from .data import correct, datasets
 from .rollout import (
@@ -25,6 +28,8 @@ from .rollout import (
     run_question,
     width,
 )
+from .routing import routing_stats
+from .status import display
 
 
 class Comparison(unittest.TestCase):
@@ -33,9 +38,101 @@ class Comparison(unittest.TestCase):
         torch.set_num_threads(1)
 
     def setUp(self):
+        self.enterContext(redirect_stdout(io.StringIO()))
         self.cfg = Config()
         self.backend = OfflineBackend(mock=True, workers=2)
         self.net = network(self.backend.dim, 7)
+
+    def test_identical_init_and_stabilization(self):
+        x = torch.randn(3, self.backend.dim) * 3 + 7
+        self.assertEqual(len(METHODS), 4)
+        for method in METHODS:
+            cfg = method_config(self.cfg, method)
+            net = network(self.backend.dim, cfg.seed, method)
+            self.assertEqual(list(net.state_dict()), list(self.net.state_dict()))
+            for key, tensor in net.state_dict().items():
+                torch.testing.assert_close(
+                    tensor, self.net.state_dict()[key], rtol=0, atol=0
+                )
+            if method.endswith("_stable"):
+                self.assertEqual((cfg.lr, cfg.entropy), (1e-5, 0.05))
+                torch.testing.assert_close(
+                    net(x),
+                    self.net(torch.nn.functional.layer_norm(x, (self.backend.dim,))),
+                )
+            else:
+                self.assertEqual((cfg.lr, cfg.entropy), (1e-4, 0.01))
+                torch.testing.assert_close(net(x), self.net(x))
+
+    def test_repeated_reasoning_and_identical_siblings(self):
+        # A single action can occupy every leaf of a wide tree.
+        for method in METHODS:
+            net = network(self.backend.dim, 7, method)
+            with torch.no_grad():
+                net.fc4.weight.zero_()
+                net.fc4.bias.zero_()
+                net.fc4.bias[ACTIONS.index("reasoning")] = 40
+            row = {"id": "fake", "problem": "1 + 2", "answer": "3"}
+            result = run_question(net, None, self.backend, row, method, self.cfg, False)
+            stats = routing_stats([result] * 5)
+            self.assertEqual(stats["unique_paths"], 1)
+            self.assertEqual(stats["dominant_path_share"], 1)
+            self.assertEqual(stats["agent_shares"]["reasoning"], 1)
+            self.assertEqual(
+                stats["agent_counts"]["reasoning"], 5 * result["usage"]["calls"]
+            )
+            self.assertLess(stats["mean_entropy"], 1e-6)
+            self.assertGreater(stats["root_pmax"], 0.999)
+            self.assertEqual(stats["same_action_forks"], stats["forks"])
+            if method.startswith("puppeteer"):
+                self.assertEqual(stats["leaves"], 5)
+                self.assertEqual(stats["forks"], 0)
+            else:
+                self.assertGreater(stats["forks"], 0)
+                self.assertGreater(stats["leaves"], 5)
+
+    def test_four_arm_reports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            experiment(run, replace(self.cfg, budget=6), "mock")
+            with redirect_stdout(io.StringIO()) as status:
+                display(run)
+            for name in METHODS:
+                self.assertIn(name, status.getvalue())
+            config = json.loads((run / "config.json").read_text())
+            self.assertFalse(config["memory"])
+            self.assertEqual(set(config["methods"]), set(METHODS))
+            report = json.loads((run / "comparison.json").read_text())
+            self.assertEqual(len(report["aime25"]["comparisons"]), 4)
+            with (run / "comparison.csv").open() as f:
+                self.assertEqual(len(list(csv.DictReader(f))), 8)
+            for method in METHODS:
+                for phase_name, n in (("train", 10), ("aime25", 4)):
+                    stage = report[phase_name][method]
+                    self.assertEqual(stage["n"], n)
+                    with (run / method / f"{phase_name}-routing.csv").open() as f:
+                        rows = list(csv.DictReader(f))
+                    self.assertEqual(
+                        [r["id"] for r in rows],
+                        [q[0] for q in config["splits"][phase_name]],
+                    )
+                    self.assertEqual(len(rows), n)
+                    self.assertEqual(int(rows[-1]["window_n"]), min(5, n))
+                    self.assertEqual(
+                        float(rows[-1]["last5_mean_entropy"]),
+                        stage["last5_routing"]["mean_entropy"],
+                    )
+                    self.assertEqual(
+                        sum(stage["routing"]["agent_counts"].values()),
+                        stage["usage"]["calls"],
+                    )
+                    self.assertAlmostEqual(
+                        sum(stage["routing"]["agent_shares"].values()), 1.0
+                    )
+                    self.assertEqual(
+                        sum(stage["routing"]["path_counts"].values()),
+                        stage["routing"]["leaves"],
+                    )
 
     def test_splits(self):
         train, test = datasets(2025)
@@ -157,10 +254,11 @@ class Comparison(unittest.TestCase):
 
     def test_hard_cap(self):
         for method in METHODS:
+            net = network(self.backend.dim, self.cfg.seed, method)
             for budget in range(2, 33):
                 cfg = replace(self.cfg, budget=budget, depth=8)
                 edges, leaves, _states, decisions, usage = rollout(
-                    self.net, self.backend, "1 + 2", method, budget, cfg
+                    net, self.backend, "1 + 2", method, budget, cfg
                 )
                 self.assertLessEqual(usage["calls"], budget)
                 self.assertEqual(
@@ -178,7 +276,7 @@ class Comparison(unittest.TestCase):
                     {i for l in leaves for i in l["path"]}, set(range(len(edges)))
                 )
                 self.assertFalse(ONLINE.intersection(e.role for e in edges))
-                if method == "tree_grpo":
+                if METHODS[method][0] == "tree_grpo":
                     self.assertGreaterEqual(decisions[0]["actual"], 2)
                     self.assertTrue(
                         all(1 <= d["actual"] <= d["wanted"] <= 4 for d in decisions)
@@ -188,6 +286,7 @@ class Comparison(unittest.TestCase):
 
     def test_freeze_and_label_blindness(self):
         for method in METHODS:
+            self.net = network(self.backend.dim, self.cfg.seed, method)
             row = {"id": "fake", "problem": "1 + 2", "answer": "3"}
             saved = [p.clone() for p in self.net.parameters()]
             a = run_question(self.net, None, self.backend, row, method, self.cfg, False)

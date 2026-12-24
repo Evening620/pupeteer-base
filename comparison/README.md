@@ -1,17 +1,28 @@
 # Puppeteer 与 Tree-GRPO 的离线数学对比
 
-每组从相同的 MLP 初值开始，在相同题序的 AIME 2024 全部 30 题上各训练一遍。等两组训练都完成后加载最终权重，在 AIME 2025 全部 30 题上测试。测试不更新参数，不选择检查点。两组都不读写结构记忆。
+每组从相同的 MLP 初值开始，在相同题序的 AIME 2024 全部 30 题上各训练一遍。等四组训练都完成后加载最终权重，在 AIME 2025 全部 30 题上测试。测试不更新参数，不选择检查点。四组都不读写结构记忆。
 
-## 从 MATH-500 实验切换
+## 四组配置
 
-本地把 `00_setup.sh`、`01_serve.sh`、`comparison/` 和根目录 `README.md` 的修改同步至 GitHub。数据缓存不需要上传。若终端一已经显示 SKYWORK READY，可保持服务运行。在终端二用 Ctrl+C 停止旧训练，再运行以下命令。
+| 目录 | 采样和更新 | MLP 输入 | 学习率 | 熵系数 |
+|---|---|---|---:|---:|
+| `puppeteer` | 阈值选择、REINFORCE | 原始向量 | 1e-4 | 0.01 |
+| `puppeteer_stable` | 阈值选择、REINFORCE | LayerNorm | 1e-5 | 0.05 |
+| `tree_grpo` | 熵分叉、Tree-GRPO | 原始向量 | 1e-4 | 0.01 |
+| `tree_grpo_stable` | 熵分叉、Tree-GRPO | LayerNorm | 1e-5 | 0.05 |
+
+按表中顺序串行训练，所有组完成训练后再依次冻结测试。两组 Stable 在每次采样、更新、测试时都对单个状态的特征维做无可训练参数的 LayerNorm。四组共享相同初始 MLP 参数、题序和生成种子规则，独立保存权重和 Adam 状态，梯度裁剪均为 1.0。原始组用 `--lr` 和 `--entropy` 调节，Stable 组用 `--stable-lr` 和 `--stable-entropy` 调节。稳定版同时改变三个因素，差异只能归因于这套组合，不能据此确定哪一个因素有效。
+
+## 从之前的实验切换
+
+本地用 `git add comparison/ README.md` 包含新增的 routing.py 和 status.py，再提交并同步至 GitHub。数据缓存不需要上传。若终端一已经显示 SKYWORK READY，可保持服务运行。在终端二用 Ctrl+C 停止旧训练，再运行以下命令。
 
 ```bash
 cd /root/autodl-tmp/pupeteer-base
 git pull --ff-only && bash 00_setup.sh client && bash 02_run.sh full
 ```
 
-`client` 安装缺少的 PyArrow 和 Monty，下载缺失题集并运行测试，无需重装 vLLM 或模型。正式实验改用 AIME 整数判分，不再依赖 math-verify。原 MATH-500 的 `runs/compare-full-7` 不会被读取或覆盖。新实验从相同的随机初始化开始，不能接着旧权重训练。
+`client` 安装缺少的 PyArrow 和 Monty，下载缺失题集并运行测试，无需重装 vLLM 或模型。正式实验改用 AIME 整数判分，不再依赖 math-verify。旧的 `runs/compare-full-7` 和 `runs/aime24-aime25-full-7` 不会被读取或覆盖。新实验从相同的随机初始化开始，不能接着旧权重训练。
 
 ## 服务器运行
 
@@ -47,7 +58,7 @@ cd /root/autodl-tmp/pupeteer-base
 bash 02_run.sh full
 ```
 
-默认目录为 `runs/aime24-aime25-full-7`。可选的 `bash 02_run.sh smoke` 用前两道训练题检查真实端点与训练，不跑 AIME25 测试，独立保存。无 GPU 时 `bash 02_run.sh mock` 只在玩具算术上检查流程。旧的 `quick` 和 `test` 参数保留给原四组 pilot。
+默认目录为 `runs/aime4-full-7`。可选的 `bash 02_run.sh smoke` 用前两道训练题检查真实端点与训练，不跑 AIME25 测试，独立保存。无 GPU 时 `bash 02_run.sh mock` 只在玩具算术上检查流程。旧的 `quick` 和 `test` 参数保留给原四组 pilot。
 
 每道训练题保存权重和 Adam 状态，每道测试题独立落盘。中断后用原命令续跑，已完成的题会跳过，中断当题可能重跑。代码、依赖、配置、题序或服务信息不一致时需要新目录。两个终端分别记录 `logs/vllm-*.log` 和 `logs/compare-*.log`。跑完后在终端一按 Ctrl+C。
 
@@ -55,7 +66,7 @@ bash 02_run.sh full
 
 ```bash
 for seed in 17 27; do
-  bash 02_run.sh full "runs/aime24-aime25-full-$seed" --seed "$seed" || break
+  bash 02_run.sh full "runs/aime4-full-$seed" --seed "$seed" || break
 done
 ```
 
@@ -65,16 +76,38 @@ done
 - [Skywork-Reward-V2-Qwen3-8B](https://huggingface.co/Skywork/Skywork-Reward-V2-Qwen3-8B) 冻结，输入题面和当前分支历史，取奖励头之前的 4096 维主干末层向量。共用原 MLP 4096→512→128→32→14。只训练 CPU 上的 Router。所有生成共用 [Qwen3-4B-Instruct-2507](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507)，temperature 0.7，top_p 0.9，最多 3072 个生成 token。长历史保留题面和最近的片段，按 UTF-8 字节保守截短，记录 `trimmed_states`。
 - 直接读取原始 personas 的角色和顺序。保留 planning、reasoning、reflect、question、critique、summarize、conclude、modify、run_python、read_file、terminate。统一屏蔽 search_arxiv、search_bing、access_website。数学任务提示要求可提交答案用 LaTeX `\boxed{...}`。Python 使用 Monty 支持的子集，限时 2 秒，限制内存和分配次数，不提供宿主文件或网络接口。文件工具只允许题面、当前分支历史、最近一次 Python 记录。工具结果交给后续路由，没有隐藏的二次生成。
 - 每组每题整棵树最多 32 次 Agent 生成，包含生成工具参数和失败的工具请求。先预留额度再并发，默认最多 2 个并发请求。终止动作、编码器、工具执行不额外消耗生成额度。默认深度上限 5。优先为活跃路径预留后续求解机会，最后一层只允许解答或提交。预算接近耗尽可只延伸一个子节点。
-- Puppeteer 是仓库数学适配基线。复用原阈值选择、无放回回退和折扣回报，阈值 2/11，每步最多 3 个角色，全局最多 6 条路径，REINFORCE 折扣 0.99。沿用 pilot 的共同数学奖励、共享前缀和更新函数，省去原框架额外的答案生成。两组均用 Adam，学习率 0.0001，熵系数 0.01。
+- Puppeteer 是仓库数学适配基线。复用原阈值选择、无放回回退和折扣回报，阈值 2/11，每步最多 3 个角色，全局最多 6 条路径，REINFORCE 折扣 0.99。沿用 pilot 的共同数学奖励、共享前缀和更新函数，省去原框架额外的答案生成。四组均用 Adam，学习率和熵系数见配置表。
 - Tree-GRPO 每个决策用合法动作归一化熵 H/log(N)，低于 0.98 目标 2 叉，达到 0.98 目标 3 叉，达到 0.997 目标 4 叉。阈值是可调初值，见 `--low`、`--high`。同层高熵优先分配剩余额度。按策略有放回抽样，相同角色可以用不同生成种子展开。记录目标和实际宽度，检查是否长期退化为固定宽度。
 - 叶子奖励为正确性乘以 `1 - 0.1 × min(路径输入输出 token / 24000, 1)`。父节点价值为直接子节点价值的算术平均，自底向上递推。根分支基线按各采样分支旧策略概率归一加权，多子分支取排除自身后的兄弟均值，单子分支取其他根子树价值均值。相对优势除以题内叶奖励标准差，下限 0.1。梯度权重从根向下均分，每条共享边只计算一次。裁剪比率 0.8–1.2，每题更新两轮。
 - 仅 Tree-GRPO 训练时给触发动作额外优势。解答未给出有效框后恢复格式 +0.05，已有错误答案被 critique 判为 FAIL +0.10，错误答案修成正确答案 +0.20。发现错误依赖答案判分与 FAIL 一致，不能保证点评中的具体推导正确。格式恢复仅衡量可解析性。可用 `--recover 0 --detect 0 --fix 0` 关闭。
-- AIME 测试冻结两组，保留各自的搜索规则。终局仅对有效的 0–999 整数投票，去前导零，平票取遍历中先出现的答案。无有效答案计错。投票后才对照标准答案。主指标是整套方法的投票准确率，结果同时受到训练方式、搜索策略和实际调用量影响，无法单独归因于信用分配。
+- AIME 测试冻结四组，保留各自的搜索规则。终局仅对有效的 0–999 整数投票，去前导零，平票取遍历中先出现的答案。无有效答案计错。投票后才对照标准答案。主指标是整套方法的投票准确率，结果同时受到训练方式、搜索策略和实际调用量影响，无法单独归因于信用分配。
+
+## 分析路由坍缩
+
+可在同一台服务器的另一个终端查看，命令只读 CSV 和配置，不发模型请求。自定义目录时替换最后的路径。
+
+```bash
+cd /root/autodl-tmp/pupeteer-base
+python3 -m comparison.status runs/aime4-full-7
+```
+
+每组的 `train-routing.csv` 和 `aime25-routing.csv` 按完成顺序每题一行，写入后可以立即查看。阶段之间重置滚动窗口。训练行统计的是这道题更新前的采样策略，梯度范数来自更新过程。主要字段如下。
+
+| 指标 | 统计口径 |
+|---|---|
+| `mean_entropy`、`mean_pmax` | 合法动作掩码后的归一化熵、最大动作概率，对每个决策节点等权平均。一次分叉只算一个决策 |
+| `root_entropy`、`root_pmax`、`root_top_action`、`root_selected` | 根节点熵、最大概率、最高概率动作和实际抽中的全部动作 |
+| `count_*`、`share_*` | 各 Agent 实际生成次数和占比，工具计入，共享前缀只计一次，terminate 单列为 `terminations` |
+| `unique_paths`、`unique_path_ratio`、`dominant_path_share` | 每条根到叶路径按动作序列去重，含显式 terminate。去重数量、去重数量除以叶子数、最常见序列占全部叶子的比例 |
+| `same_action_forks`、`forks` | 所有子分支选中同一角色的分叉数和总分叉数 |
+| `last5_*` | 最近 5 题合并后重新统计，不足 5 题取已有题目。熵按节点、角色按调用、路径按叶子计权 |
+
+如果滚动熵接近 0、最大动作概率接近 1，且同一个 Agent 和同一条路径的占比都长期接近 100%，可进一步检查策略坍缩。单题只有一条路径时，最高频路径占比天然为 100%，要结合跨题统计。若熵仍高而执行路径单一，检查阈值选择和动作掩码。若叶子多、独特路径少，检查同角色重复分叉。训练末段和冻结测试应分开分析。
 
 ## 查看结果
 
-先看 `runs/aime24-aime25-full-7/comparison.json`。两组 `aime25.accuracy` 对应每题一次最终提交。`any_correct_rate` 是至少一条叶子命中的比例，只用于诊断。`aime25.paired` 给出逐题胜负、准确率差和双侧精确 McNemar 检验。30 题每多答对一道约增加 3.33 个百分点。
+先看 `runs/aime4-full-7/comparison.csv`，每完成一组的一个阶段就更新一行，完整运行共 8 行。包含正确率、调用和 token、角色分布、路径多样性和末 5 题统计。`comparison.json` 中每组的 `routing` 和 `last5_routing` 还包含完整路径频次和根节点动作分布。逐题 JSON 的 `decisions` 含概率向量、选中角色、合法动作数、归一化熵、自然对数熵、最大概率和原始特征范数。`config.json` 的 actions 决定概率向量的坐标顺序。
 
-训练和测试的 `cost.agent_token_saving` 分别按两组实际请求的输入加输出 token 计算，正值表示 Tree-GRPO 用得少。`prefix_reuse` 只度量同一棵树相对于逐叶重复计算的前缀复用。另看 `usage.encoder_tokens`、`mean_calls`、`max_calls`、工具成功次数、截断次数、纠错事件与 `informative_forks`。后者要求不同动作且子树叶子正确率有差异。相同调用上限不保证实际用量相同。
+`aime25` 的 `accuracy` 按每题一次最终提交计算，`any_correct_rate` 是任一叶命中的比例。每阶段 `comparisons` 记录两种算法在相同配置下的对比，以及每种算法稳定版与原配置的对比。键名为 candidate_vs_reference。`agent_token_saving` 按 1 − 候选组实际输入输出 token / 参照组实际输入输出 token 计算。`prefix_reuse` 衡量同一棵树相对于逐叶重复计算的前缀复用。AIME25 另含逐题胜负、准确率差（候选组减参照组）和双侧精确 McNemar 检验。30 题每多答对一道约增加 3.33 个百分点，四个检验未做多重比较校正。
 
 `config.json` 保存参数、题号、哈希和版本，`service.json` 保存服务校验信息。每组目录分别包含 `router.pt`、`checkpoint.pt`、`train.json`、`aime25.json`。逐题记录在 `train/000.json` 和 `aime25/000.json` 等文件中，按 `edges` 下标和 `parent` 可以还原整棵树，并检查各次调用、概率、奖励和优势。
