@@ -55,6 +55,7 @@ def train(cfg, backend, net):
             **vars(cfg),
             agent=backend.agent,
             encoder=backend.encoder,
+            feature="last_hidden_raw_chat_v1" if backend.raw_hidden else "l2",
             dim=backend.dim,
             roles=list(ROLES),
         ),
@@ -168,6 +169,7 @@ def validate(cfg, backend, net):
 
 
 def evaluate(cfg, backend, net):
+    from .diagnostics import RoutingAudit
     from .memory import run_path
     from .report import EVAL, compare, summarize
     from .runtime import seed
@@ -184,6 +186,7 @@ def evaluate(cfg, backend, net):
             if any((h["gate"] == "FAIL") == is_fail for h in bank)
         )
     by = {mode: [] for mode in modes}
+    audit = RoutingAudit()
     args = [
         cfg.mock,
         backend.agent,
@@ -198,7 +201,16 @@ def evaluate(cfg, backend, net):
     with (out / f"{cfg.split}.jsonl").open("x") as f:
         for row in rows(cfg.split, cfg.n, cfg.mock):
             for mode in modes:
-                result, _ = run_path(net, backend, row, cfg, seed(cfg.seed, row["id"]), bank, mode)
+                result, _ = run_path(
+                    net,
+                    backend,
+                    row,
+                    cfg,
+                    seed(cfg.seed, row["id"]),
+                    bank,
+                    mode,
+                    audit=audit if mode == "off" else None,
+                )
                 result.update(seed=cfg.seed, protocol=protocol)
                 by[mode].append(result)
                 write(f, result)
@@ -209,7 +221,9 @@ def evaluate(cfg, backend, net):
         "n": len(by["off"]),
         "means": {m: summarize(v, EVAL) for m, v in by.items()},
         "correct": {m: sum(r["ok"] for r in v) for m, v in by.items()},
+        "routing_off": audit.summary(),
     }
+    save(out / f"{cfg.split}-routing.json", audit.rows)
     if bank:
         for m in ("off", "first"):
             report["on_minus_" + m] = compare(by["on"], by[m], EVAL)

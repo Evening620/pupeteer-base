@@ -19,6 +19,13 @@ case "$action" in
     *) echo 'usage: bash pilot/run.sh smoke|dev|test|quick|quick-smoke|quick-test runs/NAME [a|b]' >&2; exit 2 ;;
 esac
 
+serial=0
+if [[ "$host" == serial ]]; then
+    ((quick)) || { echo "Use serial with quick, quick-test or quick-smoke" >&2; exit 2; }
+    serial=1
+    host=""
+    export SHARED=1
+fi
 if [[ -n "$host" ]]; then
     if [[ "$quick" != 1 || ( "$host" != a && "$host" != b ) || "${SHARED:-0}" == 1 ]]; then
         echo "Use quick, quick-smoke or quick-test with host a or b and SHARED unset." >&2
@@ -90,7 +97,9 @@ run_lane() {
     done
 }
 
-if [[ -n "$host" ]]; then
+if ((serial)); then
+    run_lane 0 flat tree_leaf tree puppeteer 2>&1 | tee "$root/$action-serial.log"
+elif [[ -n "$host" ]]; then
     # Both rentals use the first local endpoint pair. Neither contacts the other.
     if [[ "$host" == a ]]; then methods=(flat tree_leaf); else methods=(tree puppeteer); fi
     run_lane 0 "${methods[@]}" 2>&1 | tee "$root/$action-$host.log"

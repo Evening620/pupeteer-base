@@ -210,3 +210,7 @@ runs/
 pilot/ms/
 /models/
 /.pilot-venv/
+/.vllm-venv/
+/.comparison-tools/
+/.comparison-venv/
+/logs/

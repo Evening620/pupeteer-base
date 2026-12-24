@@ -69,7 +69,9 @@ def eligible(state, h, depth):
 
 
 @torch.no_grad()
-def run_path(net, backend, row, cfg, rng, bank=(), mode="off", snapshot=None, forced=()):
+def run_path(
+    net, backend, row, cfg, rng, bank=(), mode="off", snapshot=None, forced=(), audit=None
+):
     """One deployment intervention per problem. Reservations never override legal masks."""
     before = backend.usage.copy()
     state, cost = (
@@ -103,8 +105,12 @@ def run_path(net, backend, row, cfg, rng, bank=(), mode="off", snapshot=None, fo
         else:
             routes += 1
             mask = torch.tensor([a in legal for a in ROLES])
-            p = masked(net, backend.encode(state)[None], mask)[0]
-            action = ROLES[select(p, 1, seed(rng, depth, "router"), True)[0]]
+            x = backend.encode(state)
+            p = masked(net, x[None], mask)[0]
+            draw = seed(rng, depth, "router")
+            action = ROLES[select(p, 1, draw, True)[0]]
+            if audit is not None:
+                audit.observe(net, row["id"], depth, state.gate, mask, x, p, draw, action)
         route.append(action)
         if action == STOP:
             stop = True

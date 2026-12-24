@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Linux GPU server. "client" installs and tests just the CPU experiment environment.
+set -eo pipefail
+cd "$(dirname "$0")"
+source comparison/env.sh
+mode="${1:-all}"
+case "$mode" in
+    all|client|env) ;;
+    *) echo "Usage: bash 00_setup.sh [all|client|env]" >&2; exit 2 ;;
+esac
+unset PYTHONHOME PYTHONPATH
+bootstrap="${PYTHON:-$(command -v python3)}"
+comparison_python
+if [[ "$EXP_PYTHON" == "$PWD/.comparison-venv/bin/python" ]]; then
+    if [[ ! -x "$EXP_PYTHON" ]]; then "$bootstrap" -m venv .comparison-venv; fi
+    "$EXP_PYTHON" -m pip install --upgrade pip
+    "$EXP_PYTHON" -m pip install torch==2.8.0 --index-url "${CPU_INDEX:-https://download.pytorch.org/whl/cpu}"
+    "$EXP_PYTHON" -m pip install "math-verify[antlr4_13_2]==0.9.0" "modelscope==1.40.3" "numpy==1.26.4"
+fi
+echo "[实验] $EXP_PYTHON"
+"$EXP_PYTHON" -c 'import torch,math_verify,modelscope; print(torch.__version__)'
+if ! "$EXP_PYTHON" -c 'from importlib.metadata import version; import pydantic_monty; assert version("pydantic-monty")=="0.0.18"' 2>/dev/null; then
+    "$EXP_PYTHON" -m pip install --upgrade --target "$PWD/.comparison-tools" --no-deps pydantic-monty==0.0.18
+fi
+"$EXP_PYTHON" -m comparison.data
+"$EXP_PYTHON" -m unittest -v comparison.test_comparison
+if [[ "$mode" == client ]]; then exit 0; fi
+unset PYTHONPATH
+if [[ ! -x "$VLLM_VENV/bin/vllm" ]]; then
+    if [[ ! -x "$VLLM_VENV/bin/python" ]]; then "$bootstrap" -m venv "$VLLM_VENV"; fi
+    "$VLLM_VENV/bin/python" -m pip install --upgrade pip
+    "$VLLM_VENV/bin/python" -m pip install --no-cache-dir vllm==0.11.0 transformers==4.57.1 \
+        --extra-index-url https://download.pytorch.org/whl/cu128
+fi
+"$VLLM_VENV/bin/python" - <<'PY'
+from importlib.metadata import version
+import torch, transformers, safetensors, vllm
+print('vLLM',version('vllm'),'transformers',transformers.__version__,'GPU',torch.cuda.get_device_name(0))
+if version('vllm').split('+')[0]!='0.11.0' or transformers.__version__.split('.')[0]!='4':
+    raise SystemExit('Use VLLM_VENV pointing at a separate vLLM 0.11.0 + Transformers 4 environment.')
+PY
+if [[ "$mode" == env ]]; then exit 0; fi
+"$EXP_PYTHON" - <<'PY'
+import json,os,subprocess
+from pathlib import Path
+for repo,d in [('Skywork/Skywork-Reward-V2-Qwen3-8B',Path(os.environ['SKYWORK_DIR'])),
+               ('Qwen/Qwen3-4B-Instruct-2507',Path(os.environ['MODEL_DIR'])/'Qwen3-4B-Instruct-2507')]:
+    index=d/'model.safetensors.index.json'
+    shards=set(json.loads(index.read_text())['weight_map'].values()) if index.exists() else {'model.safetensors'}
+    if not all((d/f).is_file() for f in shards|{'config.json','tokenizer.json','tokenizer_config.json'}):
+        print('Downloading missing model files',repo,d,flush=True)
+        subprocess.run(['modelscope','download',repo,'--local-dir',str(d)],check=True)
+    else:
+        print('Using',d)
+PY
+echo '准备完成。终端一运行 bash 01_serve.sh，看到 SKYWORK READY 后在终端二运行 bash 02_run.sh full。'

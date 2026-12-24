@@ -58,8 +58,12 @@ def devices(single):
     return gpus
 
 
-def serve(single=False):
+def serve(single=False, *, job=None, models=None):
     gpus = devices(single)
+    # Resolve the same executable as serve.sh before reserving ports or starting engines.
+    check_cli = subprocess.run(["bash", "pilot/serve.sh", "--check"], cwd=ROOT, check=False)
+    if check_cli.returncode:
+        raise SystemExit(check_cli.returncode)
     fractions = [float(os.getenv("EMBED_MEM", ".55")), float(os.getenv("AGENT_MEM", ".35"))]
     if not min(fractions) > 0 or sum(fractions) >= 1:
         raise SystemExit("Require positive EMBED_MEM and AGENT_MEM with sum below 1")
@@ -82,7 +86,7 @@ def serve(single=False):
     signal.signal(signal.SIGTERM, interrupt)
     try:
         # Finish encoder startup before profiling the agent on the same device.
-        for kind, model in MODELS.items():
+        for kind, model in (models or MODELS).items():
             for lane, gpu in enumerate(gpus):
                 cmd, env = configuration(lane, gpu, kind)
                 label = f"GPU {gpu} {kind} port {env['SERVE_PORT']}"
@@ -99,12 +103,16 @@ def serve(single=False):
                     raise SystemExit(f"{kind} startup timeout")
                 time.sleep(2)
         message = "LOCAL GPU READY" if single else "BOTH GPUS READY"
+        if job is not None:
+            print(message, flush=True)
+            return job()
         print(f"{message}. Keep this terminal open. Ctrl+C stops these services.", flush=True)
         while True:
             check()
             time.sleep(2)
     except KeyboardInterrupt:
-        pass
+        if job is not None:
+            raise SystemExit(130)
     finally:
         for proc, _ in children:
             try:

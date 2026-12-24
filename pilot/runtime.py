@@ -8,11 +8,14 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from threading import Lock
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import torch
 
 from .data import BASE, boxed, read
+
+SKYWORK = "Skywork/Skywork-Reward-V2-Qwen3-8B"
 
 ROLES = ("planning", "reasoning", "reflect", "critique", "modify", "terminate")
 STOP = ROLES[-1]
@@ -72,6 +75,15 @@ class State:
             + "".join(f"\n\n[{a}]\n{t}" for a, t in self.history)
         )
 
+    def reward_messages(self):
+        # No system prompt, generation prefix, gold labels or future observations.
+        question = State(self.problem, self.aime).context()
+        messages = [{"role": "user", "content": question}]
+        if self.history:
+            history = "\n\n".join(f"[{a}]\n{t}" for a, t in self.history)
+            messages.append({"role": "assistant", "content": history})
+        return messages
+
     def after(self, action, text):
         if action not in self.legal() or action == STOP:
             raise ValueError(action)
@@ -94,7 +106,10 @@ class Backend:
         self.max_tokens = max_tokens
         self.agent = os.getenv("AGENT_MODEL", "Qwen/Qwen3-4B-Instruct-2507")
         self.encoder = os.getenv("EMBED_MODEL", "Qwen/Qwen3-Embedding-8B")
+        self.raw_hidden = self.encoder == SKYWORK and not mock
         self.dim = 32 if mock else int(os.getenv("EMBED_DIM", "4096"))
+        if self.raw_hidden and self.dim != 4096:
+            raise ValueError("Skywork-Reward-V2-Qwen3-8B requires EMBED_DIM=4096")
         self.usage = Counter()
         self.workers = workers
         self._usage_lock = Lock()
@@ -119,23 +134,38 @@ class Backend:
         key = os.getenv(kind + "_API_KEY")
         if key:
             headers["Authorization"] = "Bearer " + key
-        with urlopen(Request(url, json.dumps(body).encode(), headers), timeout=300) as response:
-            return json.load(response)
+        try:
+            with urlopen(Request(url, json.dumps(body).encode(), headers), timeout=300) as response:
+                return json.load(response)
+        except HTTPError as exc:
+            detail = exc.read(1500).decode(errors="replace")
+            raise RuntimeError(f"{url} HTTP {exc.code}: {detail}") from exc
 
     def encode(self, state):
         if self.mock:
             ids = hashlib.sha256(state.context().encode()).digest()
             vector, n = [x - 127.5 for x in ids], len(state.context().split())
         else:
-            r = self.post(
-                "EMBED",
-                {"model": self.encoder, "input": [state.context()], "encoding_format": "float"},
-            )
+            body = {"model": self.encoder, "encoding_format": "float"}
+            if self.raw_hidden:
+                body.update(
+                    messages=state.reward_messages(),
+                    normalize=False,
+                    add_generation_prompt=False,
+                    add_special_tokens=False,
+                )
+            else:
+                body["input"] = [state.context()]
+            r = self.post("EMBED", body)
             vector, n = r["data"][0]["embedding"], r["usage"]["prompt_tokens"]
         x = torch.tensor(vector, dtype=torch.float32)
         if x.shape != (self.dim,) or not x.isfinite().all() or not x.norm():
             raise ValueError(f"Check EMBED_DIM and encoder response: {x.shape}")
+        if self.raw_hidden and abs(x.norm().item() - 1) < 0.01:
+            raise ValueError("Unit vector returned for Skywork. Check vLLM normalize=false.")
         self.usage.update(encoder_calls=1, encoder_tokens=n)
+        if self.raw_hidden:
+            return x
         return torch.nn.functional.normalize(x, dim=0)
 
     def call(self, state, action, rng):

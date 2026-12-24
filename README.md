@@ -1,3 +1,5 @@
+> **Puppeteer 与 Tree-GRPO 正式对比**　[MATH-500 训练 100 题、AIME25 测试、双终端运行指南](comparison/README.md)
+
 > **数学路由预实验**　[中文运行指南、ModelScope 下载和对照实验](pilot/README.md)
 
 # Multi-Agent Collaboration via Evolving Orchestration

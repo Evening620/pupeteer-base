@@ -1,5 +1,7 @@
 # Puppeteer 数学预实验
 
+**单卡 Skywork 版请直接使用 [SKYWORK.md](SKYWORK.md)**。下文保留原 Qwen3-Embedding 对照流程。
+
 先回答三个问题。树状采样是否有净节省，局部优势是否改善路由，已验证的角色组合能否跨题复用。代码只训练 Puppeteer 的路由 MLP。智能体和编码器全程冻结。暂不训练宏动作选择头，不做双路检索、熵自适应或多路径测试。
 
 ## 1. GPU 服务器准备
@@ -17,6 +19,27 @@ bash pilot/download.sh data
 bash pilot/download.sh models
 python -m unittest -v pilot.test_pilot
 ```
+
+### 单独准备 vLLM 服务环境（两台服务器各检查一次）
+
+实验依赖不包含 vLLM。遇到 `exec: vllm: not found` 或返回码 127 时，在服务终端检查 `command -v vllm` 和 `conda env list`。已有环境可直接激活它，或指定 `export VLLM_BIN=/绝对路径/bin/vllm`。启动器依次查找 VLLM_BIN、仓库的 .vllm-venv/bin/vllm 和 PATH 中的 vllm。运行 `bash pilot/serve.sh --check` 可查看最终选中的命令路径。
+
+若尚未安装，先运行 `nvidia-smi` 和 `python -V`。下面是一套用于 Linux x86_64、Python 3.11/3.12、驱动支持 CUDA 12.8 或更新版本的配置，使用 [vLLM 0.11.0 的 CUDA 12.8 预编译包](https://docs.vllm.ai/en/v0.11.0/getting_started/installation/gpu.html)。若驱动较旧，需按驱动和 GPU 型号选择兼容的构建。仅在首次配置时安装。
+
+```bash
+unset PYTHONPATH PYTHONHOME VLLM_BIN
+python -m venv .vllm-venv
+source .vllm-venv/bin/activate
+python -m pip install -U pip
+python -m pip install --no-cache-dir "vllm==0.11.0" "transformers>=4.55.2,<5" --extra-index-url https://download.pytorch.org/whl/cu128
+python -m pip check
+vllm --version
+python -c 'import torch; print(torch.__version__, torch.version.cuda, torch.cuda.get_device_name(0))'
+```
+
+重新登录时在服务终端执行 `source .vllm-venv/bin/activate`。后续启动见第 2 节。实验终端继续使用 .pilot-venv，不用重新下载模型或数据。
+
+### 实验环境检查
 
 如果曾在 Miniconda 的 base 环境遇到 `All ufuncs must have type numpy.ufunc`，请在实验终端按上面的步骤新建独立环境。vLLM 继续使用原来的服务环境。重新登录时先切到 Puppeteer 目录，执行 `unset PYTHONPATH PYTHONHOME` 和 `source .pilot-venv/bin/activate`。可用以下命令检查解释器路径、数值库以及判题依赖。
 
