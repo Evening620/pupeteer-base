@@ -7,27 +7,28 @@ import numpy as np
 import torch.nn as nn
 import yaml
 import logging
-from utils.other_utils import Singleton
-from inference.policy.base_policy import LLMPolicy, LearningPolicy
-from model.embedding import RewardModelTokenRepresentation
+# Importing as a package allows a local encoder without constructing API clients.
+from .base_policy import LLMPolicy, LearningPolicy
+from . import policy_core
 
-global_config = yaml.safe_load(open("./config/global.yaml", "r"))
+if __package__.startswith("puppeteer."):
+    from ...utils.other_utils import Singleton
+else:
+    from utils.other_utils import Singleton
+
 logger = logging.getLogger("train")
-
-from inference.policy import policy_core
-
 MLP_PolicyNetwork = Singleton(policy_core.MLP_PolicyNetwork)
 
 
-@Singleton
-class ContinuousREINFORCE(LearningPolicy):
-    def __init__(self, agent_graph, action_graph, config_path="config/policy.json"):
+class ReinforcePolicy(LearningPolicy):
+    def __init__(self, agent_graph, action_graph, config_path="config/policy.json", *,
+                 encoder=None, max_steps=None, device=None):
         super().__init__(agent_graph, action_graph)
         with open(config_path, 'r') as f:
             self.config = json.load(f)
         
         # Set parameters from config
-        self.device = self.config["device"]["type"]
+        self.device = device or self.config["device"]["type"]
         
         # Training parameters
         self.model_path = self.config["paths"]["model_path"]
@@ -50,8 +51,15 @@ class ContinuousREINFORCE(LearningPolicy):
         self.redistribution_weight = self.config["llm"]["redistribution_weight"]
         
         # Initialize state representation and policy network
-        self.state_representation = RewardModelTokenRepresentation()
-        self.policy_network = MLP_PolicyNetwork(self.state_representation.dim, self.actions_dim) 
+        if encoder is None:
+            from model.embedding import RewardModelTokenRepresentation
+            with open("./config/global.yaml") as stream:
+                max_steps = yaml.safe_load(stream)["graph"]["max_step_num"]
+            self.state_representation = RewardModelTokenRepresentation()
+            self.policy_network = MLP_PolicyNetwork(self.state_representation.dim, self.actions_dim)
+        else:
+            self.state_representation = encoder
+            self.policy_network = policy_core.MLP_PolicyNetwork(encoder.dim, self.actions_dim)
         self.policy_network = self.policy_network.to(self.device) 
         if not self.training:
             self.load_model(self.get_latest_model_path())
@@ -94,10 +102,11 @@ class ContinuousREINFORCE(LearningPolicy):
         
         # Initialize optimizer
         self.optimizer = torch.optim.Adam(self.policy_network.parameters(), lr=self.learning_rate)
-        self.max_step_num = global_config.get("graph").get("max_step_num")
+        self.max_step_num = max_steps
         self.llm_policy = LLMPolicy(self.agent_graph, self.action_graph)
         
-        atexit.register(self.save_model)
+        if encoder is None:
+            atexit.register(self.save_model)
 
     def logarithmic_cost(self, step):
         """Calculate logarithmic cost using config parameters"""
@@ -552,4 +561,6 @@ class ContinuousREINFORCE(LearningPolicy):
         except Exception as e:
             print(f"Error finding latest model: {str(e)}")
             return None
-    
+
+
+ContinuousREINFORCE = Singleton(ReinforcePolicy)

@@ -1,5 +1,5 @@
 from typing import Any
-from tools.base.base_tool import Tool
+from .base_tool import Tool
 class ToolRegistry:
     def __init__(self):
         self.tools = {}

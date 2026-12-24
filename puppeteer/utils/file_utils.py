@@ -3,12 +3,10 @@ import json
 import yaml
 import time
 import logging
-from easydict import EasyDict
 import re
 import os
 from typing import  Optional, List
 import ast
-from model import query_gpt
 # =============================
 # File / JSON / Code Utilities
 # =============================
@@ -78,7 +76,8 @@ def cmd(command: str) -> str:
     return subprocess.run(command, shell=True, text=True, stdout=subprocess.PIPE).stdout
 
 
-def get_easyDict_from_filepath(path: str) -> Optional[EasyDict]:
+def get_easyDict_from_filepath(path: str) -> Optional["EasyDict"]:
+    from easydict import EasyDict
     if path.endswith('.json'):
         with open(path, 'r', encoding="utf-8") as f:
             return EasyDict(json.load(f, strict=False))
@@ -129,7 +128,7 @@ def extract_code_from_text(text: str) -> str:
     return candidates[0][1]
 
 
-def format_code_with_prints(code: Optional[str]) -> str:
+def format_code_with_prints(code: Optional[str], query=None) -> str:
     """Ensure code has print statements for important info."""
     if code is None:
         return ""
@@ -138,5 +137,7 @@ def format_code_with_prints(code: Optional[str]) -> str:
     if re.search(r'print$begin:math:text$.+$end:math:text$', code):
         return extract_code_from_text(code)
     prompt = f"Add 'print' statements to print all necessary information.\nCode:\n{code}"
-    code_out, _ = query_gpt(prompt)
+    if query is None:
+        from model import query_gpt as query
+    code_out, _ = query(prompt)
     return extract_code_from_text(code_out) or code_out

@@ -3,13 +3,17 @@ import yaml
 import hashlib
 import re
 import time
-from utils.other_utils import JsonFormat
+if __package__.startswith("puppeteer."):
+    from ..utils.other_utils import JsonFormat
+else:
+    from utils.other_utils import JsonFormat
 from copy import deepcopy
 from abc import ABC, abstractmethod
-from model.query_manager import query_manager
-from agent.agent_info.global_info import GlobalInfo
+from .agent_info.global_info import GlobalInfo
 
-global_config = yaml.safe_load(open("./config/global.yaml", "r"))
+from pathlib import Path
+
+global_config = yaml.safe_load((Path(__file__).resolve().parents[1] / "config/global.yaml").read_text())
 
 class Agent(ABC):
     def __init__(self, role, role_prompt, index, model="gpt",  actions=[], policy=None, global_info:GlobalInfo =None, initial_dialog_history=None) -> None:
@@ -75,6 +79,7 @@ class Agent(ABC):
             "hash": self.hash
         }
     def _get_query_function(self):
+        from model.query_manager import query_manager
         def query_func(messages, system_prompt=None):
             return query_manager.query(self.model, messages, system_prompt)
         return query_func

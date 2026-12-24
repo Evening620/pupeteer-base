@@ -38,8 +38,11 @@ if [[ "$mode" != vllm ]]; then
     if ! "$EXP_PYTHON" -c 'import pyarrow.parquet' 2>/dev/null; then
         install_packages "$EXP_PYTHON" --upgrade --target "$PWD/.comparison-tools" --no-deps pyarrow==18.1.0
     fi
+    if ! "$EXP_PYTHON" -c 'import tenacity,yaml' 2>/dev/null; then
+        install_packages "$EXP_PYTHON" --upgrade --target "$PWD/.comparison-tools" --no-deps tenacity==9.1.2 PyYAML==6.0.3
+    fi
     "$EXP_PYTHON" -m comparison.data
-    "$EXP_PYTHON" -m unittest -v comparison.test_comparison
+    "$EXP_PYTHON" -m unittest -v comparison.test_comparison aligned.test_aligned
     if [[ "$mode" == client ]]; then exit 0; fi
 fi
 unset PYTHONPATH

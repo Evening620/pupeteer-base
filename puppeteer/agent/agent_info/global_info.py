@@ -1,8 +1,7 @@
 import os
 import re
 import logging
-from agent.agent_info.workflow import Workflow
-from agent.agent_info.workflow import Action
+from .workflow import Workflow, Action
 
 
 class GlobalInfo:

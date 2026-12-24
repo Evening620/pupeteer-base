@@ -53,8 +53,10 @@ os.environ.update(urls, AGENT_MODEL=names["agent"], EMBED_MODEL=SKYWORK, EMBED_D
 models = Path(os.environ["MODEL_DIR"]).resolve()
 src = Path(os.environ["SKYWORK_DIR"]).resolve()
 agent = models / names["agent"].split("/")[-1]
-marker = Path("logs/skywork-ready.json")
-lock = Path("logs/skywork-server.lock").open("a")
+aligned = os.getenv("PUPPETEER_ALIGNED") == "1"
+prefix = "logs/aligned" if aligned else "logs/skywork"
+marker = Path(prefix + "-ready.json")
+lock = Path(prefix + "-server.lock").open("a")
 try:
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 except BlockingIOError:
@@ -100,7 +102,8 @@ with tempfile.TemporaryDirectory(prefix=".skywork-", dir=models) as temp:
         tmp = marker.with_suffix(".tmp")
         tmp.write_text(json.dumps(metadata, indent=2) + "\n")
         tmp.replace(marker)
-        print("\n=== SKYWORK READY ===  现在可在终端二执行 bash 02_run.sh full")
+        script = "04_run.sh" if aligned else "02_run.sh"
+        print(f"\n=== SKYWORK READY ===  现在可在终端二执行 bash {script} full")
         print("保持本终端运行。完成全部实验后按 Ctrl+C 关闭两个服务。")
         failures = 0
         while True:

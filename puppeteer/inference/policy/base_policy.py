@@ -1,6 +1,5 @@
 import torch
 import json
-from model import query_gpt
 import re
 from abc import ABC
 from tenacity import retry, stop_after_attempt, wait_exponential
@@ -54,6 +53,7 @@ class LLMPolicy(Policy):
                                                                          max_num, 
                                                                          max_num,
                                                                          self.agent_hash_list[0])           
+        from model import query_gpt
         response, _ = query_gpt(select_prompt)
         regex = r"\b(\w{32})\b"
         matches = re.findall(regex, response)

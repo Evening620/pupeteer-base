@@ -5,19 +5,19 @@ from tenacity import retry, stop_after_attempt, wait_exponential
 import re
 from copy import deepcopy
 
-from tools.base.register  import global_tool_registry
-from tools.web_search import Web_Search
-from tools.code_interpreter import CodeInterpreter
-from tools.file_read import FileRead
+from pathlib import Path
+from .agent import Agent, global_config
+from .agent_info.global_info import GlobalInfo
+from .agent_info.workflow import Action
+from .agent_info.actions import REASONING_ACTION_LIST, TOOL_ACTION_LIST, TERMINATION_ACTION_LIST
 
-from agent.agent import Agent
-from agent.agent_info.global_info import GlobalInfo
-from agent.agent_info.workflow import Action
-from agent.agent_info.actions import REASONING_ACTION_LIST, TOOL_ACTION_LIST, TERMINATION_ACTION_LIST
-
-from utils.file_utils import format_code_with_prints, extract_code_from_text, write_code, write_text, read_code
-
-global_config = yaml.safe_load(open("./config/global.yaml", "r"))
+PROMPTS = Path(__file__).resolve().parents[1] / "prompts/general"
+if not __package__.startswith("puppeteer."):
+    from tools.base.register import global_tool_registry
+    from tools.web_search import Web_Search
+    from tools.code_interpreter import CodeInterpreter
+    from tools.file_read import FileRead
+    from utils.file_utils import format_code_with_prints, extract_code_from_text, write_code, write_text, read_code
 
 class Reasoning_Agent(Agent):
     def __init__(self, role, role_prompt, index,  model="gpt", actions=[], policy=None, global_info=None,initial_dialog_history=None) -> None:
@@ -30,7 +30,7 @@ class Reasoning_Agent(Agent):
         self._activated = True
  
         system_step_data = global_info.workflow.valid_tool_results
-        prompt_filepath = "prompts/general/system_prompt.json" 
+        prompt_filepath = PROMPTS / "system_prompt.json"
         with open(prompt_filepath, "r") as f:
             system_prompt = json.load(f)
         system_step_data = [self._compress_data(d) for d in system_step_data]
@@ -51,7 +51,7 @@ class Reasoning_Agent(Agent):
         self._activated = False
 
     def _generate_action_prompt(self, global_info, previous_results, external_tools_enabled):
-        prompt_filepath = "prompts/general/action_decide.json"
+        prompt_filepath = PROMPTS / "action_decide.json"
         with open(prompt_filepath, "r") as f:
             select_prompt = json.load(f)
         
@@ -171,7 +171,7 @@ class Reasoning_Agent(Agent):
         
         if self.actions[0] in TOOL_ACTION_LIST:
             # only format the action json, without executing it
-            prompt_filepath = "prompts/general/actions_external_tools.jsonl"
+            prompt_filepath = PROMPTS / "actions_external_tools.jsonl"
             prompt = ""
             with open(prompt_filepath, 'r', encoding='utf-8') as f:
                 for line in f:
@@ -191,7 +191,7 @@ class Reasoning_Agent(Agent):
 
             response, tokens = self._query(prompt)
             total_tokens += tokens
-            action_json = self.json_format.json_reformat(response, global_config.get("max_json_reformat_turns"))
+            action_json = self.json_format.json_reformat(response, getattr(self, "json_turns", global_config.get("max_json_reformat_turns")))
 
             if not isinstance(action_json, dict):
                 action_json = {"action": self.actions[0], "parameter": ""}
@@ -216,7 +216,7 @@ class Reasoning_Agent(Agent):
 
     def _reasoning_operation(self, action, global_info) -> str:
         logger = global_info.logger
-        prompt_filepath = "prompts/general/actions_reasoning.jsonl" 
+        prompt_filepath = PROMPTS / "actions_reasoning.jsonl"
         code_generated_type = True if global_info.task.get("req")=="code" else False
         text_generated_type = True if global_info.task.get("req")=="text" else False
         prompt = ""
@@ -273,7 +273,7 @@ class Reasoning_Agent(Agent):
     @retry(wait=wait_exponential(min=1, max=3), stop=stop_after_attempt(3))
     def _answer_operation(self, global_info) -> str:
         logger = global_info.logger
-        prompt_filepath = "prompts/general/answer_prompt.json" 
+        prompt_filepath = PROMPTS / "answer_prompt.json"
         code_generated_type = True if global_info.task.get("req")=="code" else False
         text_generated_type = True if global_info.task.get("req")=="text" else False
         with open(prompt_filepath, "r") as f:

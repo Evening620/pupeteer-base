@@ -1,9 +1,10 @@
 import os
 import json
-import networkx as nx
-import matplotlib.pyplot as plt
-from agent.agent_info.actions import REASONING_ACTION_LIST, TOOL_ACTION_LIST, TERMINATION_ACTION_LIST
-from model.model_config import model_registry
+from .actions import REASONING_ACTION_LIST, TOOL_ACTION_LIST, TERMINATION_ACTION_LIST
+if __package__.startswith("puppeteer."):
+    from ...model.model_config import model_registry
+else:
+    from model.model_config import model_registry
 
 class Action:
     def __init__(self, action:dict, result:dict, success:str, agent_role:str, agent_model:str):
@@ -171,6 +172,8 @@ class Workflow:
     
 
     def visualize(self):
+        import networkx as nx
+        import matplotlib.pyplot as plt
         G = nx.MultiDiGraph()
         node_colors = []
         for i, w in enumerate(self.workflow):

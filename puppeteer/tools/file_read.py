@@ -1,9 +1,7 @@
-from tools.base.register import global_tool_registry
-from tools.base.base_tool import Tool
+from .base.register import global_tool_registry
+from .base.base_tool import Tool
 from tenacity import retry, stop_after_attempt, wait_fixed
 import os
-from tools.utils.converter import MarkdownConverter
-from model import global_openai_client as client
 
 @global_tool_registry("read_file")
 class FileRead(Tool):
@@ -25,7 +23,12 @@ class FileRead(Tool):
         super().__init__(name=name, 
                          description="read file from local path", 
                          execute_function=self.execute)
-        self.converter = MarkdownConverter(mlm_client=client)
+        if __package__.startswith("puppeteer."):
+            self.converter = None
+        else:
+            from tools.utils.converter import MarkdownConverter
+            from model import global_openai_client as client
+            self.converter = MarkdownConverter(mlm_client=client)
 
     @retry(stop=stop_after_attempt(3), wait=wait_fixed(2))
     def execute(self, *args,**kwargs):
