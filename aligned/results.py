@@ -1,4 +1,4 @@
-"""Paired AIME25 outcomes and actual inference costs for the three frozen routers."""
+"""Paired AIME25 outcomes and actual inference costs for the frozen routers."""
 
 from itertools import combinations
 from statistics import mean
@@ -69,4 +69,4 @@ def report(run, results, reference=None):
         )
         output["paired"][f"{b}_minus_{a}"] = pair
     write(run / "comparison.json", output)
-    print(f"[三组对比] {run}/comparison.json")
+    print(f"[对比结果] {run}/comparison.json")

@@ -10,6 +10,21 @@
 
 后两组直接共用 [调度函数](rollout.py)。三组同一父节点内均无放回选人。每题默认最多 32 次生成、4 层，每次输出上限 4096 tokens。不会为凑齐 32 次而增加额外推理。用 Puppeteer 对比 Puppeteer-Budget 检查取消路径上限并改变调度的效果，用 Puppeteer-Budget 对比 Tree-GRPO 检查同一调度下的方法差异，再看实际调用和 token 差异。
 
+## 仅比较 Puppeteer-Budget 和 Tree-GRPO
+
+使用下方的实验环境和 `03_serve.sh` 服务。终端二用 `--pair` 选择两组，和 `--all` 互斥。先分别训练两个独立路由器，再分别冻结测试。每题日志及 CSV 中的 `truncated` 是达到生成上限的调用次数。测试结果以 Puppeteer-Budget 为基准，差值方向为 Tree-GRPO 减 Puppeteer-Budget。
+
+```bash
+bash 04_run.sh smoke --pair
+bash 04_run.sh full --pair
+bash 04_run.sh status runs/fair-v3-pair-full-7
+python diagnose_router.py runs/fair-v3-pair-full-7
+cat runs/fair-v3-pair-full-7/comparison.json
+python inspect_truncation.py runs/fair-v3-pair-full-7 -o runs/fair-v3-pair-full-7/truncations.html
+```
+
+再次运行相同命令会续跑。可在有已完成题目时生成离线 HTML 查看截断原文，按题号、方法、角色、调用类别和最终正误筛选。报告是生成时的快照。索引从 0 开始，与每题 JSON 的 `generations` 下标相同。报告只包含已生成的文本。也可以在本地将输入目录换成仅含一轮实验的 ZIP 文件。原提交 bd00941 的三组实验可用 `bash 04_run.sh v3 full --all` 续跑，旧两组用 `bash 04_run.sh v3 full`，旧独立预算组用 `bash 06_run.sh v3 full` 并沿用原参数。
+
 ## 服务器运行
 
 把本地仓库同步到服务器。已有模型和 vLLM 环境时，只需配置一次实验端。在服务器终端一运行以下命令。

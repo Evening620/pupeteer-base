@@ -29,6 +29,35 @@ class BudgetTest(unittest.TestCase):
     def setUpClass(cls):
         torch.set_num_threads(1)
 
+    def test_budget_pair_and_resume(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            run = Path(tmp)
+            cfg = aligned.Config()
+            with patch.object(aligned, "phase", wraps=aligned.phase) as phases:
+                aligned.experiment(run, "mock", cfg, budget_pair=True)
+            methods = [METHOD, "tree_grpo"]
+            self.assertEqual([c.args[1] for c in phases.call_args_list], methods * 2)
+            self.assertEqual(
+                [c.args[-1] for c in phases.call_args_list], [True, True, False, False]
+            )
+            self.assertFalse((run / "puppeteer").exists())
+            self.assertEqual(
+                json.loads((run / "config.json").read_text())["methods"], methods
+            )
+            report = json.loads((run / "comparison.json").read_text())
+            self.assertEqual(
+                list(report["paired"]), ["tree_grpo_minus_puppeteer_budget"]
+            )
+            pair = json.loads((run / "paired.json").read_text())
+            self.assertEqual((pair["reference"], pair["candidate"]), tuple(methods))
+            self.assertEqual(set(pair["correct"]), set(methods))
+            with patch.object(
+                aligned, "run_question", side_effect=AssertionError("replayed")
+            ):
+                aligned.experiment(run, "mock", cfg, budget_pair=True)
+            with self.assertRaises(SystemExit):
+                aligned.experiment(run, "mock", cfg, all_methods=True)
+
     def test_three_arm_comparison_and_resume(self):
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
             run = Path(tmp)

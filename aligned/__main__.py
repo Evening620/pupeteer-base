@@ -1,4 +1,4 @@
-"""AIME comparison with an optional third, budget-matched Puppeteer arm."""
+"""AIME comparisons for the original, budget-matched, or all three routers."""
 
 import argparse
 import fcntl
@@ -121,6 +121,7 @@ def phase(folder, method, backend, cfg, rows, train):
         window = routing_stats(results[-5:], router.pool)
         item = csv_row(method, name, i + 1, record, window)
         item.update(
+            truncated=record["usage"].get("truncated", 0),
             unused_calls=record["unused_calls"],
             completion=record["usage"]["completion"],
             prompt=record["usage"]["prompt"],
@@ -135,7 +136,7 @@ def phase(folder, method, backend, cfg, rows, train):
                 f"{method} {name} {i + 1}/{len(rows)} {row['id']} calls={record['usage']['calls']} "
                 f"tokens={record['agent_tokens']} prompt={record['usage'].get('prompt', 0)} "
                 f"completion={record['usage'].get('completion', 0)} encoder={record['usage'].get('encoder_tokens', 0)} "
-                f"ok={record['ok']} H={r['mean_entropy']:.5f} pmax={r['mean_pmax']:.5f} "
+                f"truncated={item['truncated']} ok={record['ok']} H={r['mean_entropy']:.5f} pmax={r['mean_pmax']:.5f} "
                 f"root_H={r['root_entropy']:.5f} root_pmax={r['root_pmax']:.5f} "
                 f"top={r['dominant_agent']}({r['dominant_agent_share']:.1%}) paths={r['unique_paths']}/{r['leaves']} "
                 f"last5_paths={window['unique_paths']} last5_top_share={window['dominant_path_share']:.1%} {record['seconds']:.1f}s",
@@ -248,7 +249,9 @@ def add_budget_metadata(config):
             config["sources"][str(p)] = hashlib.sha256(p.read_bytes()).hexdigest()
 
 
-def experiment(run, mode, cfg, all_methods=False):
+def experiment(run, mode, cfg, all_methods=False, *, budget_pair=False):
+    if all_methods and budget_pair:
+        raise ValueError("Choose either the matched pair or all three methods")
     mock = mode == "mock"
     if cfg.web and not mock and not os.getenv("TAVILY_API_KEY", "").strip():
         raise SystemExit("联网实验需先设置 TAVILY_API_KEY。离线对照请去掉 --web。")
@@ -264,9 +267,9 @@ def experiment(run, mode, cfg, all_methods=False):
             train, test = train[:1], test[:1]
     backend, meta = service(mock)
     config = manifest(mode, cfg, train, test, meta)
-    if all_methods:
+    if all_methods or budget_pair:
         add_budget_metadata(config)
-        config["methods"] = list(ALL_METHODS)
+        config["methods"] = [METHOD, "tree_grpo"] if budget_pair else list(ALL_METHODS)
     path = run / "config.json"
     if not path.exists() and any(p.name != ".lock" for p in run.iterdir()):
         raise SystemExit(f"目录 {run} 已有其他文件，请指定新的 --run 目录。")
@@ -277,7 +280,7 @@ def experiment(run, mode, cfg, all_methods=False):
     check_runtime()
     write(path, config)
     print(
-        f"[{mode}] {run} AIME24={len(train)} AIME25={len(test)} actions={config['actions']} web={cfg.web}",
+        f"[{mode}] {run} AIME24={len(train)} AIME25={len(test)} methods={config['methods']} actions={config['actions']} web={cfg.web}",
         flush=True,
     )
     for method in config["methods"]:
@@ -286,9 +289,12 @@ def experiment(run, mode, cfg, all_methods=False):
         method: phase(run / method, method, backend, cfg, test, False)
         for method in config["methods"]
     }
-    if all_methods:
+    if all_methods or budget_pair:
         write_report(run, result)
-    report = paired(result["puppeteer"], result["tree_grpo"])
+    reference = METHOD if budget_pair else "puppeteer"
+    report = paired(result[reference], result["tree_grpo"])
+    if budget_pair:
+        report.update(reference=reference, candidate="tree_grpo")
     report["correct"] = {m: sum(r["ok"] for r in rows) for m, rows in result.items()}
     report["n"] = len(test)
     write(run / "paired.json", report)
@@ -301,7 +307,11 @@ def main():
         "mode", choices=("mock", "smoke", "full"), nargs="?", default="full"
     )
     parser.add_argument("--seed", type=int, default=7)
-    parser.add_argument("--all", action="store_true", help="三组串行训练，再冻结测试")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--pair", action="store_true", help="只运行 Puppeteer-Budget 和 Tree-GRPO"
+    )
+    group.add_argument("--all", action="store_true", help="三组串行训练，再冻结测试")
     parser.add_argument(
         "--budget", type=int, default=32, choices=range(3, 33), metavar="3..32"
     )
@@ -330,6 +340,8 @@ def main():
     if args.budget != 32:
         suffix += f"b{args.budget}-"
     label = "fair-v3" if args.all else "aligned-v3"
+    if args.pair:
+        label = "fair-v3-pair"
     run = args.run or Path(f"runs/{label}-{suffix}{args.mode}-{args.seed}")
     run.mkdir(parents=True, exist_ok=True)
     with (run / ".lock").open("a") as lock:
@@ -351,6 +363,7 @@ def main():
                 high=args.high,
             ),
             all_methods=args.all,
+            budget_pair=args.pair,
         )
 
 

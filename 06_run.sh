@@ -4,9 +4,10 @@ cd "$(dirname "$0")"
 source comparison/env.sh
 export CUDA_VISIBLE_DEVICES="" PYTHONUNBUFFERED=1
 unset PUPPETEER_ALIGNED PUPPETEER_BUDGET
-if [[ "${1:-}" == v2 ]]; then
+if [[ "${1:-}" == v2 || "${1:-}" == v3 ]]; then
+    version="$1"
     shift
-    exec bash 04_run.sh budget-v2 "$@"
+    exec bash 04_run.sh "budget-$version" "$@"
 fi
 comparison_python
 if [[ "${1:-}" == status ]]; then
