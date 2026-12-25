@@ -9,7 +9,7 @@ if [[ "${1:-}" == status ]]; then
     suffix=full-7
     if [[ "${1:-}" == --web ]]; then suffix=web-full-7; shift; fi
     dir="runs/fair-v3-$suffix"
-    for prefix in fair-v3-pair fair-v3 aligned-v3 aligned-v2 aligned; do
+    for prefix in fair-v3-pair-t0.7 fair-v3-pair fair-v3 aligned-v3 aligned-v2 aligned; do
         if [[ -f "runs/$prefix-$suffix/config.json" ]]; then dir="runs/$prefix-$suffix"; break; fi
     done
     exec "$EXP_PYTHON" -m comparison.status "${1:-$dir}"

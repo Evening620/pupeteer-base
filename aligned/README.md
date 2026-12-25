@@ -12,15 +12,15 @@
 
 ## 仅比较 Puppeteer-Budget 和 Tree-GRPO
 
-使用下方的实验环境和 `03_serve.sh` 服务。终端二用 `--pair` 选择两组，和 `--all` 互斥。先分别训练两个独立路由器，再分别冻结测试。每题日志及 CSV 中的 `truncated` 是达到生成上限的调用次数。测试结果以 Puppeteer-Budget 为基准，差值方向为 Tree-GRPO 减 Puppeteer-Budget。
+使用下方的实验环境和 `03_serve.sh` 服务。终端二用 `--pair` 选择两组，和 `--all` 互斥。两组训练和测试的 Agent 生成温度均为 0.7，结果单独存放，不续跑 0.1 的旧检查点。先分别训练两个独立路由器，再分别冻结测试。每题日志及 CSV 中的 `truncated` 是达到生成上限的调用次数。测试结果以 Puppeteer-Budget 为基准，差值方向为 Tree-GRPO 减 Puppeteer-Budget。
 
 ```bash
 bash 04_run.sh smoke --pair
 bash 04_run.sh full --pair
-bash 04_run.sh status runs/fair-v3-pair-full-7
-python diagnose_router.py runs/fair-v3-pair-full-7
-cat runs/fair-v3-pair-full-7/comparison.json
-python inspect_truncation.py runs/fair-v3-pair-full-7 -o runs/fair-v3-pair-full-7/truncations.html
+bash 04_run.sh status runs/fair-v3-pair-t0.7-full-7
+python diagnose_router.py runs/fair-v3-pair-t0.7-full-7
+cat runs/fair-v3-pair-t0.7-full-7/comparison.json
+python inspect_truncation.py runs/fair-v3-pair-t0.7-full-7 -o runs/fair-v3-pair-t0.7-full-7/truncations.html
 ```
 
 再次运行相同命令会续跑。可在有已完成题目时生成离线 HTML 查看截断原文，按题号、方法、角色、调用类别和最终正误筛选。报告是生成时的快照。索引从 0 开始，与每题 JSON 的 `generations` 下标相同。报告只包含已生成的文本。也可以在本地将输入目录换成仅含一轮实验的 ZIP 文件。原提交 bd00941 的三组实验可用 `bash 04_run.sh v3 full --all` 续跑，旧两组用 `bash 04_run.sh v3 full`，旧独立预算组用 `bash 06_run.sh v3 full` 并沿用原参数。
@@ -74,7 +74,7 @@ tar -czf fair-v3-results.tar.gz --exclude='*.pt' --exclude='*.tmp' --exclude='.l
 - Puppeteer 直接使用 [REINFORCE_continuous.py](../puppeteer/inference/policy/REINFORCE_continuous.py) 的前向、轨迹复制、成本、终止结算、折扣回报和更新。按 `p > 2/N` 降序选择，无动作越线时无放回采样 3 个。图满后保留能执行的前缀。无动态动作屏蔽，起点可以直接终止。按路径正确性给 +1 或 −1，步成本使用源码的对数函数及 `2 × 4 × action.tokens / 100000`，搜索系数 −1.5，其他非终止动作 −1，终止系数 0.5。未主动停止时按源码追加终止策略项。以每题为单位求和并减去决策熵之和，Adam 1e-4，不裁剪梯度。
 - Tree-GRPO 使用同一输入、网络、Agent、工具和判分。归一化熵低于 0.814277、位于两个分位点之间、达到 0.859410 时分别请求 2、3、4 个子分支，同一父节点内无放回采样。预算不足时可缩到单分支。保留原树方法的正确性与成本叶奖励、子节点均值回传、根策略加权基线、其他兄弟均值或其他根子树均值基线，采用两轮裁剪更新。官方提示不要求 PASS/FAIL，训练时用上一答案确实错误且 critique 出现明确错误词作为检测代理。格式恢复、检错、改对的额外信用分别为 0.05、0.10、0.20。测试无更新。
 - 直接加载 [personas.jsonl](../puppeteer/personas/personas.jsonl)，调用 [Reasoning_Agent](../puppeteer/agent/reasoning_agent.py) 和带 AIME 答案格式说明的原角色提示词。推理动作包括 planning、reasoning、critique、reflect、question、summarize、conclude、modify，另有 terminate 和 5 个工具。AIME 使用 GSM-Hard 数字任务提示和逐路径汇总，按 0–999 整数规范化后多数投票，并列取最后出现的新候选。无有效候选时跳过汇总并弃票，无法解析的汇总也弃票，合法数字 0 保留。全体弃票时预测为空，按错误计。只从推理和工具解读正文提取 FINAL ANSWER 或独立的 LaTeX 方框答案，工具输出与参数不能直接投票。每条分支隔离当前题的历史，避免跨分支污染。
-- 按本次实验约定，三组统一用 Qwen3-4B-Instruct-2507 和 Skywork-Reward-V2-Qwen3-8B 最后一层原始向量，CPU 训练 MLP。温度 0.1、top_p 1、每次最多 4096 输出 token。推理服务拒绝超长输入时压缩最长消息重试，计入 context_trims。论文使用不同模型和数据集，此处检验相同本地模型下的路由差异。
+- 按本次实验约定，三组统一用 Qwen3-4B-Instruct-2507 和 Skywork-Reward-V2-Qwen3-8B 最后一层原始向量，CPU 训练 MLP。`--pair` 温度为 0.7，其余入口为 0.1。top_p 为 1，每次最多 4096 输出 token。推理服务拒绝超长输入时压缩最长消息重试，计入 context_trims。论文使用不同模型和数据集，此处检验相同本地模型下的路由差异。
 - [微软已停用 Bing Search API](https://learn.microsoft.com/en-us/lifecycle/announcements/bing-search-api-retirement)。保留 search_bing 名称和提示，改用 Tavily Basic Search，不生成搜索引擎的额外答案。access_website 用 Tavily Basic Extract，search_arxiv 用 arXiv 接口。详见 [Tavily 计费](https://docs.tavily.com/documentation/api-credits)。密钥缺失时拒绝启动联网实验，部分限额或鉴权错误会中断，避免中途切换到离线池。
 - 三组复用 PythonInterpreter 和 FileRead 的执行入口。Python 在新的 WASI 实例内运行，限制 10 秒、256 MiB 内存、16 KiB 输出，不挂载宿主机目录。启动时验证 itertools、fractions、SymPy。读文件参数提示只列本分支的 problem.txt、history.txt 和存在时的 python.txt。Python 末尾的单独表达式可本地转为打印，无需额外调用。
 - 预算按整题实际生成计，包括工具参数、JSON 修复、程序修复、结果解读和路径汇总。每次选人后先为工具保留两次生成，再允许至多一次参数修复及一次程序修复。若不足以汇总所有路径，先用模型汇总有冲突的候选，其余路径以本路径已有有效候选投票，记录为 `budget_vote`。无候选记录为 `empty`。未调用汇总模型的 `aggregate_call` 为 null。终止、编码器及工具执行本身不占生成次数。官方成本仍按 action.tokens 计算，额外修复和汇总计入实际用量。

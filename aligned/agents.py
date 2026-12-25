@@ -88,6 +88,8 @@ class History:
 
 
 class LocalBackend(Backend):
+    temperature = 0.1
+
     def post(self, kind, body):
         # Only retry rejected (not generated) prompts exceeding the vLLM context.
         body = deepcopy(body)
@@ -136,7 +138,7 @@ class LocalBackend(Backend):
                 "model": self.agent,
                 "messages": messages,
                 "seed": rng,
-                "temperature": 0.1,
+                "temperature": self.temperature,
                 "top_p": 1.0,
                 "max_tokens": 4096,
             },

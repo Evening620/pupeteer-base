@@ -41,9 +41,21 @@ class BudgetTest(unittest.TestCase):
                 [c.args[-1] for c in phases.call_args_list], [True, True, False, False]
             )
             self.assertFalse((run / "puppeteer").exists())
-            self.assertEqual(
-                json.loads((run / "config.json").read_text())["methods"], methods
-            )
+            config = json.loads((run / "config.json").read_text())
+            self.assertEqual(config["methods"], methods)
+            self.assertEqual(config["temperature"], 0.7)
+            response = {
+                "choices": [{"message": {"content": "7"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 1},
+            }
+            for phase_call in phases.call_args_list:
+                backend = phase_call.args[2]
+                with (
+                    patch.object(backend, "mock", False),
+                    patch.object(backend, "post", return_value=response) as post,
+                ):
+                    backend.generate("3+4", 7)
+                self.assertEqual(post.call_args.args[1]["temperature"], 0.7)
             report = json.loads((run / "comparison.json").read_text())
             self.assertEqual(
                 list(report["paired"]), ["tree_grpo_minus_puppeteer_budget"]

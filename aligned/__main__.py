@@ -25,6 +25,7 @@ from .rollout import Router, routing_stats, run_question
 from .tools import TOOL_VERSIONS, check_runtime
 
 CALIBRATION = json.loads(Path(__file__).with_name("aime24_entropy.json").read_text())
+PAIR_TEMPERATURE = 0.7
 ALL_METHODS = ("puppeteer", METHOD, "tree_grpo")
 
 METHODS = ("puppeteer", "tree_grpo")
@@ -199,7 +200,7 @@ def manifest(mode, cfg, train, test, meta):
         "upstream": "OpenBMB/ChatDev@b24e6e6bd00bb04d317e0447cb7acb1e4973c83a",
         "agent": MODEL,
         "encoder": SKYWORK,
-        "temperature": 0.1,
+        "temperature": LocalBackend.temperature,
         "top_p": 1,
         "max_tokens": 4096,
         "actions": list(pool.actions),
@@ -267,6 +268,9 @@ def experiment(run, mode, cfg, all_methods=False, *, budget_pair=False):
             train, test = train[:1], test[:1]
     backend, meta = service(mock)
     config = manifest(mode, cfg, train, test, meta)
+    if budget_pair:
+        config["temperature"] = PAIR_TEMPERATURE
+    backend.temperature = config["temperature"]
     if all_methods or budget_pair:
         add_budget_metadata(config)
         config["methods"] = [METHOD, "tree_grpo"] if budget_pair else list(ALL_METHODS)
@@ -280,7 +284,7 @@ def experiment(run, mode, cfg, all_methods=False, *, budget_pair=False):
     check_runtime()
     write(path, config)
     print(
-        f"[{mode}] {run} AIME24={len(train)} AIME25={len(test)} methods={config['methods']} actions={config['actions']} web={cfg.web}",
+        f"[{mode}] {run} AIME24={len(train)} AIME25={len(test)} methods={config['methods']} temperature={backend.temperature} actions={config['actions']} web={cfg.web}",
         flush=True,
     )
     for method in config["methods"]:
@@ -341,7 +345,7 @@ def main():
         suffix += f"b{args.budget}-"
     label = "fair-v3" if args.all else "aligned-v3"
     if args.pair:
-        label = "fair-v3-pair"
+        label = f"fair-v3-pair-t{PAIR_TEMPERATURE}"
     run = args.run or Path(f"runs/{label}-{suffix}{args.mode}-{args.seed}")
     run.mkdir(parents=True, exist_ok=True)
     with (run / ".lock").open("a") as lock:
