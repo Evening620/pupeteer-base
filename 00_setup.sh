@@ -51,7 +51,7 @@ if [[ "$mode" != vllm ]]; then
     echo '[工具] 首次启动 Python 沙箱需本地编译并缓存，可能需要几十秒'
     "$EXP_PYTHON" -m aligned.tools
     "$EXP_PYTHON" -m comparison.data
-    "$EXP_PYTHON" -m unittest -v comparison.test_comparison aligned.test_aligned budget.test_budget
+    "$EXP_PYTHON" -m unittest -v comparison.test_comparison aligned.test_aligned budget.test_budget v4.test_v4
     if [[ "$mode" == client ]]; then exit 0; fi
 fi
 unset PYTHONPATH

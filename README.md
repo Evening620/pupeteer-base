@@ -1,3 +1,5 @@
+> **V4 结构状态路由**　[Tree-GRPO 单组实验，固定熵阈值 0.8 和 0.9，沿用 V3 采样、工具和预算调度](v4/README.md)
+
 > **AIME 离线三组实验 v3**　[一条命令依次运行 Puppeteer、Puppeteer-Budget、Tree-GRPO](aligned/README.md)
 
 > **Puppeteer-Budget**　[取消全局路径上限，按 Tree-GRPO 规则分配 32 次生成预算，独立运行及三组对比](budget/README.md)
