@@ -4,7 +4,9 @@ set -eo pipefail
 cd "$(dirname "$0")"
 [[ -f pilot/skywork.py ]] || { echo "请把两个脚本放在 Skywork-Pilot 目录，与 pilot/ 同级。" >&2; exit 2; }
 mkdir -p logs
-log="logs/vllm-$(date +%Y%m%d-%H%M%S)-$$.log"
+label=vllm
+if [[ "${PUPPETEER_BUDGET:-}" == 1 ]]; then label=budget-vllm; fi
+log="logs/$label-$(date +%Y%m%d-%H%M%S)-$$.log"
 echo "服务日志 $PWD/$log"
 exec > >(tee -a "$log") 2>&1
 unset PYTHONHOME PYTHONPATH VLLM_BIN VLLM_PYTHON
@@ -54,7 +56,8 @@ models = Path(os.environ["MODEL_DIR"]).resolve()
 src = Path(os.environ["SKYWORK_DIR"]).resolve()
 agent = models / names["agent"].split("/")[-1]
 aligned = os.getenv("PUPPETEER_ALIGNED") == "1"
-prefix = "logs/aligned" if aligned else "logs/skywork"
+budget = os.getenv("PUPPETEER_BUDGET") == "1"
+prefix = "logs/budget" if budget else "logs/aligned" if aligned else "logs/skywork"
 marker = Path(prefix + "-ready.json")
 lock = Path(prefix + "-server.lock").open("a")
 try:
@@ -102,7 +105,7 @@ with tempfile.TemporaryDirectory(prefix=".skywork-", dir=models) as temp:
         tmp = marker.with_suffix(".tmp")
         tmp.write_text(json.dumps(metadata, indent=2) + "\n")
         tmp.replace(marker)
-        script = "04_run.sh" if aligned else "02_run.sh"
+        script = "06_run.sh" if budget else "04_run.sh" if aligned else "02_run.sh"
         print(f"\n=== SKYWORK READY ===  现在可在终端二执行 bash {script} full")
         print("保持本终端运行。完成全部实验后按 Ctrl+C 关闭两个服务。")
         failures = 0

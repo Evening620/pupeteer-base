@@ -16,6 +16,8 @@ MODELS = {"embed": "Qwen/Qwen3-Embedding-8B", "agent": "Qwen/Qwen3-4B-Instruct-2
 
 def port(lane, kind):
     base = 8200 if os.getenv("PUPPETEER_ALIGNED") == "1" else 8100
+    if os.getenv("PUPPETEER_BUDGET") == "1":
+        base = 8300
     return base + lane * 100 + int(kind == "embed")
 
 

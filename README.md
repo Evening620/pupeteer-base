@@ -1,3 +1,5 @@
+> **Puppeteer-Budget**　[取消全局路径上限，按 Tree-GRPO 规则分配 32 次生成预算，独立运行及三组对比](budget/README.md)
+
 > **新实验 · 第二张 GPU**　[官方策略 Puppeteer 与 Tree-GRPO 共用 Agent 和工具，AIME24 → AIME25](aligned/README.md)
 
 > **Puppeteer 与 Tree-GRPO 四组对比及路由坍缩诊断**　[AIME24 训练 30 题、AIME25 测试 30 题、双终端运行指南](comparison/README.md)

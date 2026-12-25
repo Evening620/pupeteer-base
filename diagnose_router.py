@@ -145,17 +145,27 @@ def tree_report(run, split, last, cfg):
 def report(run, split, last):
     cfg = json.loads((run / "config.json").read_text())
     tree_report(run, split, last, cfg)
-    files = sorted((run / "puppeteer" / split).glob("[0-9][0-9][0-9].json"))
+    budget = "puppeteer_budget" in cfg["methods"]
+    method = "puppeteer_budget" if budget else "puppeteer"
+    title = "Puppeteer-Budget" if budget else "Puppeteer"
+    files = sorted((run / method / split).glob("[0-9][0-9][0-9].json"))
     if not files:
         return
     actions = cfg["actions"]
     n = len(actions)
     rows = [json.loads(f.read_text()) for f in files[-last:]]
     print(
-        f"\n{run}  Puppeteer  {split}  最近 {len(rows)}/{len(files)} 题  N={n}  均匀={1 / n:.2%}  阈值={2 / n:.2%}"
+        f"\n{run}  {title}  {split}  最近 {len(rows)}/{len(files)} 题  N={n}  均匀={1 / n:.2%}  阈值={2 / n:.2%}"
     )
     token_report(rows)
     all_d = [d for r in rows for d in r["decisions"]]
+    if budget:
+        wanted = Counter(d["wanted"] for d in all_d)
+        actual = Counter(d["actual"] for d in all_d)
+        print(
+            f"平均路径数={mean(len(r['leaves']) for r in rows):.2f}  "
+            f"候选数={dict(sorted(wanted.items()))}  执行数={dict(sorted(actual.items()))}"
+        )
     for tag, ds in [
         ("全部", all_d),
         ("根节点", [d for d in all_d if d["parent"] == -1]),
