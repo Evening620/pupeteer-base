@@ -1,3 +1,5 @@
+> **AIME 离线三组实验 v3**　[一条命令依次运行 Puppeteer、Puppeteer-Budget、Tree-GRPO](aligned/README.md)
+
 > **Puppeteer-Budget**　[取消全局路径上限，按 Tree-GRPO 规则分配 32 次生成预算，独立运行及三组对比](budget/README.md)
 
 > **新实验 · 第二张 GPU**　[官方策略 Puppeteer 与 Tree-GRPO 共用 Agent 和工具，AIME24 → AIME25](aligned/README.md)

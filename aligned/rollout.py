@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import torch
 
-from comparison.agents import SOLVE
+from comparison.agents import ONLINE, SOLVE, TOOLS
 from comparison.data import correct
 from comparison.rollout import credit, entropy, width
 from comparison.routing import routing_stats as offline_stats
@@ -28,6 +28,7 @@ from .agents import (
     marked_number,
     new_problem,
     number,
+    valid_candidates,
     vote,
 )
 
@@ -144,9 +145,53 @@ def run_question(router, row, method, cfg):
         return score(router, method, cfg, row, before, *result)
 
 
+def extra_slots(free, paths, active, steps_left):
+    """Both uncapped algorithms reserve future levels with exactly this rule."""
+    capacity = (free - paths - active) // 2
+    target = max(active, (free - paths + active) // (1 + steps_left))
+    return min(capacity, target - active)
+
+
+def generation_reserve(action):
+    return 0 if action == STOP else 2 if action in TOOLS | ONLINE else 1
+
+
+def finalize_leaves(branches, records, ledger):
+    # If tools needed the final spare calls, prioritize resolving conflicting
+    # candidates. Never submit an empty candidate list or exceed the shared cap.
+    values = [valid_candidates(b.info) for b in branches]
+    nonempty = [i for i, v in enumerate(values) if v]
+    priority = sorted(nonempty, key=lambda i: len(set(values[i])) <= 1)
+    funded = set(priority[: ledger.free])
+    leaves = []
+    for i, b in enumerate(branches):
+        call = None
+        tokens = 0
+        if not values[i]:
+            answer, mode = "", "empty"
+        elif i not in funded:
+            answer, mode = vote(values[i]), "budget_vote"
+        else:
+            call = len(ledger.calls)
+            answer, tokens = ledger.aggregate(b.info, records[b.path[-1]]["action"])
+            mode = "aggregate" if answer else "invalid"
+        leaves.append(
+            {
+                "path": list(b.path),
+                "answer": answer,
+                "candidates": values[i],
+                "aggregation": mode,
+                "aggregate_call": call,
+                "tokens": tokens + sum(records[k]["tokens"] for k in b.path),
+            }
+        )
+    return leaves
+
+
 def sample(router, method, cfg, question, rng):
     """No reference answer reaches the agents, the budget scheduler or the vote."""
-    base = method == "puppeteer"
+    base = method != "tree_grpo"
+    capped = method == "puppeteer"
     backend = router.state_representation
     ACTIONS, ROLES = router.pool.actions, router.pool.roles
     ledger = Ledger(backend, cfg.budget, rng, router.pool)
@@ -158,42 +203,49 @@ def sample(router, method, cfg, question, rng):
         ]
         if not active or ledger.free < len(branches) + len(active):
             break
-        # Reserve one aggregation per path plus one generation per live edge.
-        # A new sibling needs both. Tree-GRPO also budgets for later depths.
-        extra = (ledger.free - len(branches) - len(active)) // 2
-        if base:
-            extra = min(extra, cfg.parallel - len(branches))
-        else:
-            target = max(
-                len(active),
-                (ledger.free - len(branches) + len(active)) // (1 + cfg.depth - depth),
+        if capped:
+            extra = min(
+                (ledger.free - len(branches) - len(active)) // 2,
+                cfg.parallel - len(branches),
             )
-            extra = min(extra, target - len(active))
+        else:
+            extra = extra_slots(
+                ledger.free, len(branches), len(active), cfg.depth - depth
+            )
         nodes = []
         for branch in active:
-            if base:
+            if capped:
                 nodes.append((branch, None, None, 0))
             else:
                 x = backend.encode(History(branch.info))
-                p = router.policy_network(x[None]).detach()[0]
+                with torch.no_grad():
+                    p = router.policy_network(x[None])[0]
                 nodes.append((branch, x, p, entropy(p, len(ACTIONS))))
-        if not base:
+        if not capped:
             nodes.sort(key=lambda n: -n[3])
         pending = []
         for branch, x, p, h in nodes:
             if base:
-                x, p, ids, raw = router.route(branch.info, 1 + extra)
+                x, p, ids, raw = (
+                    router.route(branch.info, 1 + extra)
+                    if capped
+                    else router.select(branch.info, x, 1 + extra)
+                )
                 h = entropy(p, len(ACTIONS))
                 wanted = len(raw)
             else:
                 wanted = width(h, cfg)
                 ids, draws = tree_draws(p, min(1 + extra, wanted))
                 raw = ids
+            if not ids or len(set(ids)) != len(ids):
+                raise RuntimeError("Empty or duplicate sibling draw")
+            available_extra = extra
             extra -= len(ids) - 1
             parent = branch.path[-1] if branch.path else -1
             decisions.append(
                 {
                     "parent": parent,
+                    "available_extra": available_extra,
                     "depth": depth,
                     "entropy": h,
                     "entropy_nats": h * log(len(ACTIONS)),
@@ -232,13 +284,19 @@ def sample(router, method, cfg, question, rng):
                 )
                 pending.append((idx, nxt))
         # Run existing paths first, then their new siblings, as in GraphReasoning.step.
-        ledger.reserved = len(branches) + sum(
-            ACTIONS[edges[i].a] != STOP for i, _ in pending
-        )
+        if base and len(branches) != len(router.current_trajectories):
+            raise RuntimeError("Puppeteer trajectory IDs diverged from scheduled paths")
+        required = sum(generation_reserve(ACTIONS[edges[i].a]) for i, _ in pending)
+        # Each pending action owns a generation slot and one aggregation slot.
+        # Successful tools require a second generation for the actual answer.
+        # Fund those before any optional JSON/code repairs.
+        if required > ledger.free:
+            raise RuntimeError("Unfunded tool action")
+        ledger.reserved = min(ledger.free, required + len(branches))
         for i, nxt in sorted(pending, key=lambda t: t[1].info.path_id):
             e = edges[i]
             role = ACTIONS[e.a]
-            ledger.reserved -= int(role != STOP)
+            ledger.reserved -= generation_reserve(role)
             first = len(ledger.calls)
             action = LocalAgent(e.a, ledger).execute(nxt.info)
             e.tokens = sum(c["prompt"] + c["completion"] for c in ledger.calls[first:])
@@ -260,17 +318,7 @@ def sample(router, method, cfg, question, rng):
                 e.record["draw_prob"] = e.draw_prob
         records.extend(edges[i].record for i, _ in pending)
         ledger.reserved = 0
-    leaves = []
-    for b in branches:
-        answer, tokens = ledger.aggregate(b.info, records[b.path[-1]]["action"])
-        leaves.append(
-            {
-                "path": list(b.path),
-                "answer": answer,
-                "aggregate_call": len(ledger.calls) - 1,
-                "tokens": tokens + sum(edges[i].tokens for i in b.path),
-            }
-        )
+    leaves = finalize_leaves(branches, records, ledger)
     return (
         ledger,
         branches,
@@ -297,7 +345,7 @@ def score(
     prediction,
 ):
     gold = row["answer"]
-    base = method == "puppeteer"
+    base = method != "tree_grpo"
     stats = {}
     for i, (b, leaf) in enumerate(zip(branches, leaves, strict=True)):
         ok = int(correct(leaf["answer"], gold))
@@ -345,9 +393,21 @@ def score(
                 bonus=e.bonus,
             )
     usage = ledger.backend.usage - before
+    for k in ("calls", "prompt", "completion", "tool_executions", "truncated"):
+        usage.setdefault(k, 0)
+    charged = [i for e in records for i in e["call_ids"]] + [
+        l["aggregate_call"] for l in leaves if l["aggregate_call"] is not None
+    ]
+    if sorted(charged) != list(range(len(ledger.calls))):
+        raise RuntimeError("Incomplete generation accounting")
     assert len(ledger.calls) == usage["calls"] <= cfg.budget
     result = dict(
         id=row["id"],
+        budget=cfg.budget,
+        unused_calls=cfg.budget - len(ledger.calls),
+        valid_votes=sum(bool(l["answer"]) for l in leaves),
+        vote_counts=dict(Counter(l["answer"] for l in leaves if l["answer"])),
+        aggregation_counts=dict(Counter(l["aggregation"] for l in leaves)),
         prediction=prediction,
         ok=int(correct(prediction, gold)),
         any_correct=max(l["ok"] for l in leaves),
@@ -371,7 +431,18 @@ def routing_stats(rows, pool):
     )
     total = max(1, counts.total())
     agents = {a: counts[a] for a in pool.actions if a != STOP}
+    leaves = [leaf for row in rows for leaf in row["leaves"]]
     result.update(
+        valid_votes=sum(bool(l["answer"]) for l in leaves),
+        no_candidate=sum(l["aggregation"] == "empty" for l in leaves),
+        budget_votes=sum(l["aggregation"] == "budget_vote" for l in leaves),
+        invalid_aggregations=sum(l["aggregation"] == "invalid" for l in leaves),
+        all_abstain=sum(not r["valid_votes"] for r in rows),
+        repeated_siblings=sum(
+            len(d["selected"]) != len(set(d["selected"]))
+            for r in rows
+            for d in r["decisions"]
+        ),
         agent_counts=agents,
         agent_shares={k: v / total for k, v in agents.items()},
         dominant_agent=max(agents, key=agents.get) if counts else "",

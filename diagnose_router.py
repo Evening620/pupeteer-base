@@ -5,7 +5,7 @@ import json
 import math
 from collections import Counter, defaultdict
 from pathlib import Path
-from statistics import mean
+from statistics import mean, quantiles
 from struct import pack, unpack
 
 
@@ -137,15 +137,19 @@ def tree_report(run, split, last, cfg):
         )
         if split == "train" and len(group) >= 3:
             hs = sorted(d["entropy"] for d in group)
-            print(
-                f"  训练熵  1/3分位={hs[len(hs) // 3]:.6f}  2/3分位={hs[2 * len(hs) // 3]:.6f}"
-            )
+            q1, q2 = quantiles(hs, n=3, method="inclusive")
+            print(f"  训练熵  1/3分位={q1:.6f}  2/3分位={q2:.6f}")
 
 
 def report(run, split, last):
     cfg = json.loads((run / "config.json").read_text())
     tree_report(run, split, last, cfg)
-    budget = "puppeteer_budget" in cfg["methods"]
+    for method in ("puppeteer", "puppeteer_budget"):
+        if method in cfg["methods"]:
+            report_puppeteer(run, split, last, cfg, method == "puppeteer_budget")
+
+
+def report_puppeteer(run, split, last, cfg, budget):
     method = "puppeteer_budget" if budget else "puppeteer"
     title = "Puppeteer-Budget" if budget else "Puppeteer"
     files = sorted((run / method / split).glob("[0-9][0-9][0-9].json"))
@@ -213,7 +217,15 @@ def main():
     args = parser.parse_args()
     if args.last < 0:
         parser.error("--last 应为非负整数")
-    runs = [args.run] if args.run else sorted(Path("runs").glob("aligned-*/"))
+    runs = (
+        [args.run]
+        if args.run
+        else sorted(
+            p
+            for prefix in ["aligned-", "fair-v3-", "puppeteer-budget-"]
+            for p in Path("runs").glob(prefix + "*/")
+        )
+    )
     found = False
     for run in runs:
         if (run / "config.json").exists():

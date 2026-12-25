@@ -8,41 +8,48 @@ if [[ "${1:-}" == status ]]; then
     shift
     suffix=full-7
     if [[ "${1:-}" == --web ]]; then suffix=web-full-7; shift; fi
-    dir="runs/aligned-v2-$suffix"
-    if [[ ! -f "$dir/config.json" && -f "runs/aligned-$suffix/config.json" ]]; then dir="runs/aligned-$suffix"; fi
+    dir="runs/fair-v3-$suffix"
+    for prefix in fair-v3 aligned-v3 aligned-v2 aligned; do
+        if [[ -f "runs/$prefix-$suffix/config.json" ]]; then dir="runs/$prefix-$suffix"; break; fi
+    done
     exec "$EXP_PYTHON" -m comparison.status "${1:-$dir}"
 fi
 mkdir -p logs
 log="logs/aligned-$(date +%Y%m%d-%H%M%S)-$$.log"
 echo "[实验] $EXP_PYTHON  日志 $log"
-if [[ "${1:-}" == legacy ]]; then
+if [[ "${1:-}" == legacy || "${1:-}" == v2 || "${1:-}" == budget-v2 ]]; then
+    version="$1"
     # Resume with the exact old sources. Do not bypass the manifest checks or
     # switch branches in a workspace that may be serving a second GPU.
     shift
     mkdir -p runs
-    "$EXP_PYTHON" - "$@" <<'PY' 2>&1 | tee -a "$log"
+    "$EXP_PYTHON" - "$version" "$@" <<'PY' 2>&1 | tee -a "$log"
 import subprocess, sys, tempfile, zipfile
 from pathlib import Path
 
 rev = "32185d0f0f762c194804a296131f5a97086fd78e"
-args = sys.argv[1:]
+version = sys.argv[1]
+if version != "legacy":
+    rev = "90048b7b070e1010414b17b637d80dca43369c34"
+module = "budget" if version=="budget-v2" else "aligned"
+args = sys.argv[2:]
 for i, arg in enumerate(args):
     if arg == "--run" and i+1 < len(args):
         args[i+1] = str(Path(args[i+1]).resolve())
     elif arg.startswith("--run="):
         args[i] = "--run=" + str(Path(arg[6:]).resolve())
 if subprocess.run(["git", "cat-file", "-e", rev + "^{commit}"]).returncode:
-    sys.exit("旧版本 32185d0 不在本地 Git 历史中，请先取回该提交再续跑。")
+    sys.exit(f"旧版本 {rev[:7]} 不在本地 Git 历史中，请先取回该提交再续跑。")
 with tempfile.TemporaryDirectory(prefix="aligned-legacy-") as tmp:
     root = Path(tmp)
     archive = root / "source.zip"
     subprocess.run(["git", "archive", "--format=zip", "-o", str(archive), rev,
-                    "aligned", "comparison", "pilot", "puppeteer"], check=True)
+                    "aligned", "comparison", "pilot", "puppeteer", *(["budget"] if version!="legacy" else [])], check=True)
     with zipfile.ZipFile(archive) as files:
         files.extractall(root)
     for folder in ("logs", "runs", "pilot/data", "pilot/raw", "pilot/ms"):
         (root / folder).symlink_to(Path.cwd() / folder, target_is_directory=True)
-    sys.exit(subprocess.call([sys.executable, "-m", "aligned", *args], cwd=root))
+    sys.exit(subprocess.call([sys.executable, "-m", module, *args], cwd=root))
 PY
     exit 0
 fi

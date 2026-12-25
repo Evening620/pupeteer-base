@@ -1,4 +1,4 @@
-"""Two matched routers, independent of the earlier four-arm experiment."""
+"""AIME comparison with an optional third, budget-matched Puppeteer arm."""
 
 import argparse
 import fcntl
@@ -8,9 +8,11 @@ import os
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from statistics import mean
 
 import torch
 
+from budget.rollout import METHOD, BudgetRouter
 from comparison.__main__ import paired, summarize, write
 from comparison.data import datasets
 from comparison.routing import csv_row, write_csv
@@ -18,7 +20,12 @@ from pilot import dual
 from pilot.runtime import SKYWORK
 
 from .agents import MODEL, ROOT, LocalBackend, Pool
+from .results import report as write_report
 from .rollout import Router, routing_stats, run_question
+from .tools import TOOL_VERSIONS, check_runtime
+
+CALIBRATION = json.loads(Path(__file__).with_name("aime24_entropy.json").read_text())
+ALL_METHODS = ("puppeteer", METHOD, "tree_grpo")
 
 METHODS = ("puppeteer", "tree_grpo")
 
@@ -31,8 +38,8 @@ class Config:
     depth: int = 4
     parallel: int = 3
     budget: int = 32
-    low: float = 0.98
-    high: float = 0.997
+    low: float = CALIBRATION["low"]
+    high: float = CALIBRATION["high"]
     recover: float = 0.05
     detect: float = 0.1
     fix: float = 0.2
@@ -73,7 +80,8 @@ def phase(folder, method, backend, cfg, rows, train):
     name = "train" if train else "aime25"
     logs = folder / name
     logs.mkdir(parents=True, exist_ok=True)
-    router = Router(backend, cfg, train)
+    router_cls = BudgetRouter if method == METHOD else Router
+    router = router_cls(backend, cfg, train)
     net = router.policy_network
     checkpoint = folder / "checkpoint.pt"
     start = 0
@@ -111,7 +119,15 @@ def phase(folder, method, backend, cfg, rows, train):
                 )
         results.append(record)
         window = routing_stats(results[-5:], router.pool)
-        table.append(csv_row(method, name, i + 1, record, window))
+        item = csv_row(method, name, i + 1, record, window)
+        item.update(
+            unused_calls=record["unused_calls"],
+            completion=record["usage"]["completion"],
+            prompt=record["usage"]["prompt"],
+            encoder_tokens=record["usage"]["encoder_tokens"],
+            tool_executions=record["usage"]["tool_executions"],
+        )
+        table.append(item)
         if not resumed or i + 1 == len(rows):
             write_csv(folder / f"{name}-routing.csv", table)
             r = record["routing"]
@@ -128,7 +144,11 @@ def phase(folder, method, backend, cfg, rows, train):
     if train:
         save(folder / "router.pt", net.state_dict())
     summary = summarize(results)
-    summary.update(routing=routing_stats(results, router.pool), last5_routing=window)
+    summary.update(
+        routing=routing_stats(results, router.pool),
+        last5_routing=window,
+        mean_leaves=mean(len(r["leaves"]) for r in results),
+    )
     write(folder / f"{name}.json", summary)
     return results
 
@@ -150,6 +170,7 @@ def manifest(mode, cfg, train, test, meta):
     files.extend(
         Path(f)
         for f in (
+            "aligned/aime24_entropy.json",
             "pilot/data.py",
             "pilot/runtime.py",
             "pilot/sampling.py",
@@ -183,10 +204,13 @@ def manifest(mode, cfg, train, test, meta):
         "actions": list(pool.actions),
         "roles": list(pool.roles),
         "memory": False,
+        "protocol": "aime-v3",
+        "vote": "abstain on missing or invalid answer, preserve numeric zero, last introduced tie winner",
+        "allocation": "reserve tool parameter and interpretation before optional repair; prioritize conflicting candidates for aggregation",
         "dynamic_mask": False,
         "answer_format": "AIME integer, FINAL ANSWER or boxed",
         "tools": {
-            "python": "Monty",
+            "python": TOOL_VERSIONS,
             "file": "branch files",
             "web": "Tavily basic + arXiv" if cfg.web else "disabled",
         },
@@ -198,6 +222,9 @@ def manifest(mode, cfg, train, test, meta):
             "clip_grad": None,
         },
         "tree_grpo": {
+            "calibration": CALIBRATION
+            if (cfg.low, cfg.high) == (Config.low, Config.high)
+            else {"source": "manual"},
             "replacement": False,
             "ratio": "conditional on earlier sibling draws",
             "clip_grad": 1.0,
@@ -209,7 +236,19 @@ def manifest(mode, cfg, train, test, meta):
     }
 
 
-def experiment(run, mode, cfg):
+def add_budget_metadata(config):
+    config["scheduler"] = {
+        "method": METHOD,
+        "allocation": "tree_grpo",
+        "priority": "descending_entropy",
+        "global_path_limit": None,
+    }
+    for p in sorted(Path("budget").glob("*.py")):
+        if not p.name.startswith("test_"):
+            config["sources"][str(p)] = hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+def experiment(run, mode, cfg, all_methods=False):
     mock = mode == "mock"
     if cfg.web and not mock and not os.getenv("TAVILY_API_KEY", "").strip():
         raise SystemExit("联网实验需先设置 TAVILY_API_KEY。离线对照请去掉 --web。")
@@ -225,6 +264,9 @@ def experiment(run, mode, cfg):
             train, test = train[:1], test[:1]
     backend, meta = service(mock)
     config = manifest(mode, cfg, train, test, meta)
+    if all_methods:
+        add_budget_metadata(config)
+        config["methods"] = list(ALL_METHODS)
     path = run / "config.json"
     if not path.exists() and any(p.name != ".lock" for p in run.iterdir()):
         raise SystemExit(f"目录 {run} 已有其他文件，请指定新的 --run 目录。")
@@ -232,16 +274,21 @@ def experiment(run, mode, cfg):
         raise SystemExit(
             f"{path} 与当前配置、代码或数据不一致，请指定新的 --run 目录。"
         )
+    check_runtime()
     write(path, config)
     print(
         f"[{mode}] {run} AIME24={len(train)} AIME25={len(test)} actions={config['actions']} web={cfg.web}",
         flush=True,
     )
-    result = {}
-    for method in METHODS:
+    for method in config["methods"]:
         phase(run / method, method, backend, cfg, train, True)
-        result[method] = phase(run / method, method, backend, cfg, test, False)
-    report = paired(*(result[m] for m in METHODS))
+    result = {
+        method: phase(run / method, method, backend, cfg, test, False)
+        for method in config["methods"]
+    }
+    if all_methods:
+        write_report(run, result)
+    report = paired(result["puppeteer"], result["tree_grpo"])
     report["correct"] = {m: sum(r["ok"] for r in rows) for m, rows in result.items()}
     report["n"] = len(test)
     write(run / "paired.json", report)
@@ -254,6 +301,10 @@ def main():
         "mode", choices=("mock", "smoke", "full"), nargs="?", default="full"
     )
     parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument("--all", action="store_true", help="三组串行训练，再冻结测试")
+    parser.add_argument(
+        "--budget", type=int, default=32, choices=range(3, 33), metavar="3..32"
+    )
     parser.add_argument(
         "--web",
         action="store_true",
@@ -276,7 +327,10 @@ def main():
         suffix += "readme-"
     if (args.low, args.high) != (Config.low, Config.high):
         suffix += f"h{args.low}-{args.high}-"
-    run = args.run or Path(f"runs/aligned-v2-{suffix}{args.mode}-{args.seed}")
+    if args.budget != 32:
+        suffix += f"b{args.budget}-"
+    label = "fair-v3" if args.all else "aligned-v3"
+    run = args.run or Path(f"runs/{label}-{suffix}{args.mode}-{args.seed}")
     run.mkdir(parents=True, exist_ok=True)
     with (run / ".lock").open("a") as lock:
         try:
@@ -290,11 +344,13 @@ def main():
             Config(
                 web=args.web,
                 seed=args.seed,
+                budget=args.budget,
                 depth=depth,
                 parallel=parallel,
                 low=args.low,
                 high=args.high,
             ),
+            all_methods=args.all,
         )
 
 

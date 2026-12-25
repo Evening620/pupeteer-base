@@ -48,6 +48,123 @@ class Aligned(unittest.TestCase):
     def setUpClass(cls):
         torch.set_num_threads(1)
 
+    def test_zero_is_valid_and_missing_answers_abstain(self):
+        info = new_problem("compute")
+        pool = Pool(False)
+        backend = LocalBackend(mock=True)
+        ledger = Ledger(backend, 3, 42, pool)
+        with (
+            patch.object(
+                backend, "generate", return_value=("FINAL ANSWER: unknown", 2, 1, False)
+            ),
+            redirect_stdout(io.StringIO()),
+        ):
+            LocalAgent(pool.actions.index("reasoning"), ledger).execute(info)
+        self.assertEqual(info.answers, [])
+        info.answers.extend(["", "not a number", "1000"])
+        self.assertEqual(ledger.aggregate(info, "reasoning"), ("", 0))
+        self.assertEqual(len(ledger.calls), 1)
+        info.answers.append("000")
+        with patch.object(backend, "generate", return_value=("0", 2, 1, False)) as f:
+            self.assertEqual(ledger.aggregate(info, "reasoning"), ("0", 3))
+            self.assertNotIn("not a number", f.call_args.args[0])
+        with patch.object(backend, "generate", return_value=("", 2, 0, False)):
+            self.assertEqual(ledger.aggregate(info, "reasoning"), ("", 2))
+        self.assertEqual(vote(["", "", "0"]), "0")
+        self.assertEqual(vote(["", ""]), "")
+        self.assertEqual(vote([]), "")
+
+    def test_python_and_file_tools(self):
+        info = new_problem("test")
+        code = "from itertools import permutations\nfrom fractions import Fraction\nimport sympy as s\nprint(len(list(permutations('abc'))),Fraction(1,2),s.factorial(4))"
+        self.assertEqual(local_tool("run_python", code, info), (True, "6 1/2 24"))
+        self.assertEqual(local_tool("run_python", "7*8", info), (True, "56"))
+        self.assertFalse(
+            local_tool("run_python", "print(open('/etc/passwd').read())", info)[0]
+        )
+        self.assertFalse(local_tool("run_python", "x=11", info)[0])
+        ok, text = local_tool("run_python", "print('x'*20000)\nprint(123)", info)
+        self.assertTrue(ok and text.endswith("123"))
+        self.assertIn("truncated", text)
+        self.assertLessEqual(len(text), 5000)
+        pool = Pool(False)
+        ledger = Ledger(LocalBackend(mock=True), 8, 5, pool)
+        responses = [
+            '{"parameter":"data.txt"}',
+            '{"parameter":"problem.txt"}',
+            "FINAL ANSWER: 000",
+        ]
+        with (
+            patch.object(
+                ledger.backend,
+                "generate",
+                side_effect=[(t, 4, 3, False) for t in responses],
+            ) as f,
+            redirect_stdout(io.StringIO()),
+        ):
+            a = LocalAgent(pool.actions.index("read_file"), ledger).execute(info)
+        self.assertEqual(a.result["step_data"], "test")
+        self.assertEqual(info.answers, ["0"])
+        self.assertEqual(
+            [g["kind"] for g in ledger.calls],
+            ["tool_parameter", "json_repair", "tool_answer"],
+        )
+        msg = f.call_args_list[0].args[0][-1]["content"]
+        self.assertIn("problem.txt", msg)
+        self.assertNotIn("data.txt", msg)
+        self.assertNotIn("python.txt", msg)
+        self.assertFalse(local_tool("read_file", "python.txt", info)[0])
+
+    def test_tight_tool_budget(self):
+        pool = Pool(False)
+        for n in (2, 3):
+            info = new_problem("test")
+            ledger = Ledger(LocalBackend(mock=True), n, 7, pool)
+            responses = [
+                '{"parameter":"print(undefined_name)"}',
+                "print(3+4)",
+                "FINAL ANSWER: 7",
+            ]
+            with (
+                patch.object(
+                    ledger.backend,
+                    "generate",
+                    side_effect=[(t, 4, 3, False) for t in responses],
+                ),
+                redirect_stdout(io.StringIO()),
+            ):
+                a = LocalAgent(pool.actions.index("run_python"), ledger).execute(info)
+            self.assertEqual(a.success, "Success" if n == 3 else "Failure")
+            self.assertEqual(len(ledger.calls), 3 if n == 3 else 1)
+            if n == 3:
+                self.assertEqual(
+                    local_tool("read_file", "python.txt", info), (True, "7")
+                )
+                self.assertEqual(
+                    [g["kind"] for g in ledger.calls],
+                    ["tool_parameter", "repair_python", "tool_answer"],
+                )
+
+    def test_calibration_train_only(self):
+        from .calibrate import calibrate
+
+        names = [f"aime24-{p}-{n:02d}" for p in ("I", "II") for n in range(1, 16)]
+
+        def read(name):
+            self.assertRegex(name, r"^tree_grpo/train/0[0-2][0-9].json$")
+            i = int(name.split("/")[-1][:3])
+            return {
+                "id": names[i],
+                "decisions": [{"entropy": i / 30, "legal_count": 11}],
+            }
+
+        cfg = calibrate(read)
+        self.assertEqual(cfg["target_counts"], [10, 10, 10])
+        self.assertAlmostEqual(cfg["low"], 29 / 90)
+        names[0] = "aime25-0"
+        with self.assertRaises(ValueError):
+            calibrate(read)
+
     def test_source_and_pools(self):
         self.assertEqual(Pool(True).actions, ACTIONS)
         self.assertEqual(
@@ -112,8 +229,12 @@ class Aligned(unittest.TestCase):
         ):
             result = run_question(router, ROW, "puppeteer", cfg)
         self.assertEqual(result["decisions"][0]["selected"], ["terminate"])
-        self.assertEqual(result["usage"]["calls"], 1)
-        self.assertEqual(result["generations"][0]["kind"], "aggregate")
+        self.assertEqual(result["usage"]["calls"], 0)
+        self.assertEqual(result["generations"], [])
+        self.assertIsNone(result["leaves"][0]["aggregate_call"])
+        self.assertEqual(result["prediction"], "")
+        self.assertEqual(result["ok"], 0)
+        self.assertEqual(result["routing"]["all_abstain"], 1)
         self.assertEqual(result["leaves"][0]["policy_actions"], ["TerminatorAgent"])
 
     def test_budget_and_execution(self):
@@ -135,7 +256,9 @@ class Aligned(unittest.TestCase):
                         sum(l["tokens"] for l in result["leaves"]),
                     )
                     ids = [i for e in result["edges"] for i in e["call_ids"]] + [
-                        l["aggregate_call"] for l in result["leaves"]
+                        l["aggregate_call"]
+                        for l in result["leaves"]
+                        if l["aggregate_call"] is not None
                     ]
                     self.assertEqual(sorted(ids), list(range(result["usage"]["calls"])))
                     for d in result["decisions"]:
@@ -171,7 +294,16 @@ class Aligned(unittest.TestCase):
             self.assertAlmostEqual(float(masked(lambda x: x, p, mask)[idx]) / old, 1.0)
         self.assertAlmostEqual(draws[-1][1], 1.0)
         self.assertEqual(
-            [width(h, Config()) for h in (0.97999, 0.98, 0.99699, 0.997)], [2, 3, 3, 4]
+            [
+                width(h, Config())
+                for h in (
+                    Config.low - 1e-6,
+                    Config.low,
+                    Config.high - 1e-6,
+                    Config.high,
+                )
+            ],
+            [2, 3, 3, 4],
         )
 
     def test_boxed_candidates_and_recovery(self):
@@ -233,7 +365,7 @@ class Aligned(unittest.TestCase):
             action = LocalAgent(pool.actions.index("run_python"), ledger).execute(info)
         self.assertEqual(
             [c["kind"] for c in ledger.calls],
-            ["tool_parameter", "format_python", "tool_answer"],
+            ["tool_parameter", "tool_answer"],
         )
         self.assertEqual(action.result["step_data"].strip(), "7")
         self.assertTrue(info.answers)

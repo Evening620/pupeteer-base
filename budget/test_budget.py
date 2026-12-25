@@ -29,6 +29,61 @@ class BudgetTest(unittest.TestCase):
     def setUpClass(cls):
         torch.set_num_threads(1)
 
+    def test_three_arm_comparison_and_resume(self):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            run = Path(tmp)
+            cfg = aligned.Config(budget=12)
+            aligned.experiment(run, "mock", cfg, all_methods=True)
+            config = json.loads((run / "config.json").read_text())
+            self.assertFalse(config["memory"])
+            self.assertEqual(config["tree_grpo"]["calibration"]["questions"], 30)
+            self.assertTrue(
+                config["tree_grpo"]["calibration"]["low"]
+                < config["tree_grpo"]["calibration"]["high"]
+            )
+            report = json.loads((run / "comparison.json").read_text())
+            self.assertEqual(len(report["paired"]), 3)
+            self.assertEqual(set(report["methods"]), {"puppeteer", METHOD, "tree_grpo"})
+            for name, stats in report["methods"].items():
+                self.assertEqual(stats["repeated_siblings"], 0)
+                self.assertLessEqual(stats["max_calls"], 12)
+                self.assertEqual(stats["mean_calls"] + stats["mean_unused_calls"], 12)
+                for p in run.glob(name + "/aime25/*.json"):
+                    r = json.loads(p.read_text())
+                    self.assertNotIn("", r["vote_counts"])
+                    self.assertEqual(r["valid_votes"], sum(r["vote_counts"].values()))
+                    for leaf in r["leaves"]:
+                        if not leaf["candidates"]:
+                            self.assertIsNone(leaf["aggregate_call"])
+                            self.assertEqual(leaf["answer"], "")
+            with patch.object(
+                aligned, "run_question", side_effect=AssertionError("replayed")
+            ):
+                aligned.experiment(run, "mock", cfg, all_methods=True)
+            with self.assertRaises(SystemExit):
+                aligned.experiment(
+                    run, "mock", replace(cfg, budget=16), all_methods=True
+                )
+
+    def test_tools_always_have_interpretation_even_at_limit(self):
+        for n in (3, 4, 5, 8, 16, 24, 32):
+            cfg = replace(CFG, budget=n)
+            router = BudgetRouter(LocalBackend(mock=True), cfg, False)
+            ids = [
+                router.pool.actions.index(a)
+                for a in ("run_python", "read_file", "reasoning")
+            ]
+            with patch.object(
+                router, "select_agents_by_threshold", return_value=torch.tensor([ids])
+            ):
+                row = run_question(router, ROW, cfg)
+            self.assertLessEqual(row["usage"]["calls"], n)
+            for edge in row["edges"]:
+                if edge["action"] in ("run_python", "read_file"):
+                    self.assertEqual(edge["success"], "Success")
+                    kinds = [row["generations"][i]["kind"] for i in edge["call_ids"]]
+                    self.assertEqual(kinds, ["tool_parameter", "tool_answer"])
+
     def test_real_policy_and_no_global_cap(self):
         for name in (
             "forward",
@@ -150,7 +205,7 @@ class BudgetTest(unittest.TestCase):
             before = snapshot()
             entry.experiment(run, "mock", CFG, True, ref)
             with patch.object(
-                entry, "run_question", side_effect=AssertionError("replay")
+                aligned, "run_question", side_effect=AssertionError("replay")
             ):
                 entry.experiment(run, "mock", CFG, True, ref)
             self.assertEqual(before, snapshot())
@@ -182,7 +237,7 @@ class BudgetTest(unittest.TestCase):
             entry.experiment(trial, "mock", CFG, True, ref)
             self.assertTrue((trial / METHOD / "aime25.json").is_file())
             self.assertFalse((trial / "comparison.json").exists())
-            with self.assertRaisesRegex(SystemExit, "aligned-v2"):
+            with self.assertRaisesRegex(SystemExit, "aligned-v3"):
                 entry.compare(trial, ref)
 
     def test_services(self):

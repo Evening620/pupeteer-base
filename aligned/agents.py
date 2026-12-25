@@ -15,9 +15,8 @@ from pilot.runtime import STOP, Backend, seed
 from puppeteer.agent.agent_info.global_info import GlobalInfo
 from puppeteer.agent.reasoning_agent import Reasoning_Agent
 from puppeteer.model.model_config import ModelConfig, model_registry
-from puppeteer.utils.file_utils import format_code_with_prints
 
-from .tools import local_tool
+from .tools import branch_files, local_tool
 from .web import web_tool
 
 ROOT = Path(__file__).resolve().parents[1] / "puppeteer"
@@ -128,7 +127,7 @@ class LocalBackend(Backend):
                 text = json.dumps({"action": "read_file", "parameter": "problem.txt"})
             elif "Return in json format" in last:
                 text = json.dumps({"parameter": "mathematics"})
-            elif "Add 'print'" in last:
+            elif "Repair this Python program" in last:
                 text = "print(7)"
             return text, len(str(messages).split()), len(text.split()), False
         result = self.post(
@@ -188,8 +187,9 @@ class Ledger:
         return text, p + c
 
     def aggregate(self, info, role):
-        # GraphReasoning.aggregate_answers for the numeric task, including [].
-        candidates = info.state_answers
+        candidates = valid_candidates(info)
+        if not candidates:
+            return "", 0
         prompt = "\n".join(PROMPTS["gsm_aggregation"]).format(
             str([a + "\n" for a in candidates])
         )
@@ -197,7 +197,64 @@ class Ledger:
             "\nFor AIME, a single \\boxed{n} is also accepted instead of plain digits."
         )
         text, cost = self.query(role, "aggregate", prompt)
-        return number(text or (candidates[-1] if candidates else "")), cost
+        return number(text), cost
+
+
+def valid_candidates(info):
+    return [n for raw in info.state_answers if (n := number(raw))]
+
+
+class ToolParameters:
+    """Parse JSON without rewriting Python strings. At most one paid repair."""
+
+    def __init__(self, agent):
+        self.agent = agent
+
+    def json_reformat(self, text, max_try_times):
+        agent = self.agent
+        role = agent.action
+        for attempt in range(2):
+            raw = text.strip()
+            if raw.startswith("```") and raw.endswith("```"):
+                raw = re.sub(
+                    r"^```(?:json|python|py)?\s*", "", raw[:-3], flags=re.IGNORECASE
+                ).strip()
+            try:
+                obj = json.loads(raw)
+            except (ValueError, RecursionError):
+                obj = None
+            param = obj.get("parameter") if isinstance(obj, dict) else None
+            if role == "read_file":
+                if param is None:
+                    param = raw.strip('"')
+                if isinstance(param, str) and param.strip() in agent.files:
+                    return {"action": role, "parameter": param.strip()}
+            elif isinstance(param, str) and param.strip():
+                return {"action": role, "parameter": param}
+            elif (
+                role == "run_python"
+                and not raw.startswith("{")
+                and ("print(" in raw or text.lstrip().startswith("```python"))
+            ):
+                return {"action": role, "parameter": raw}
+            if attempt or agent.ledger.free <= 1:
+                break
+            hint = (
+                " Choose exactly one filename from " + ", ".join(agent.files)
+                if role == "read_file"
+                else ""
+            )
+            text, _ = agent.ledger.query(
+                role,
+                "json_repair",
+                "Return only a JSON object with string fields action and parameter for "
+                + role
+                + "."
+                + hint
+                + "\n"
+                + text,
+            )
+        return {"action": role, "parameter": ""}
 
 
 class LocalAgent(Reasoning_Agent):
@@ -213,12 +270,25 @@ class LocalAgent(Reasoning_Agent):
             persona["actions"],
             persona["policy"],
         )
-        self.json_turns = min(10, ledger.free)
+        self.json_format = ToolParameters(self)
+        self.json_turns = 1
         self.answered_tool = False
 
     def _query(self, query):
-        # Keep the upstream role prompt and JSON tool schema intact. Only add
-        # the AIME convention to prompts that request an actual answer.
+        # Keep the role and JSON schema. Describe only available tool resources.
+        if not self.answered_tool and self.action == "read_file":
+            query = query.replace("data.txt", "problem.txt")
+            query += (
+                "\nOnly these files exist: "
+                + ", ".join(self.files)
+                + ". Use the exact filename. problem.txt contains the question, history.txt the current branch."
+            )
+        if not self.answered_tool and self.action == "run_python":
+            query = query.replace(
+                "using only standard python libraries",
+                "using Python standard libraries or SymPy",
+            )
+            query += "\nUse print for the result. itertools, fractions, math and sympy are available. No files or network."
         if self.answered_tool or (
             self.action not in (TOOLS | ONLINE)
             and "FINAL ANSWER:" in query.partition("*Your previous reasoning")[0]
@@ -253,37 +323,45 @@ class LocalAgent(Reasoning_Agent):
         if role not in TOOLS:
             raise ValueError(role)
         arg = action.get("parameter", "")
-        if role == "run_python" and self.ledger.free >= 2:
-            arg = format_code_with_prints(
-                arg, lambda prompt: self.ledger.query(role, "format_python", prompt)
-            )
+        if not arg:
+            self.ledger.backend.usage.update(tool_invalid_parameter=1)
+            return False, "Missing or invalid tool parameter"
         self.ledger.backend.usage.update(tool_executions=1)
         ok, data = local_tool(role, str(arg), global_info)
         self.answered_tool = True
-        if ok and not self.ledger.free:
-            self.ledger.backend.usage.update(tool_answers_skipped=1)
-            return False, "No generation left for tool answer"
+        if not ok and role == "run_python" and self.ledger.free >= 2:
+            fixed, _ = self.ledger.query(
+                role,
+                "repair_python",
+                "Repair this Python program. Return only Python code with a printed result. "
+                "Use standard libraries or SymPy. No external resources.\n"
+                + arg
+                + "\nError: "
+                + data,
+            )
+            self.ledger.backend.usage.update(tool_executions=1, python_repairs=1)
+            ok, data = local_tool(role, fixed, global_info)
+        if ok and self.ledger.free < 1:
+            raise RuntimeError("Missing reserved tool answer")
         return ok, data
 
     def execute(self, info):
+        self.files = branch_files(info) if self.action == "read_file" else {}
         previous = info.dialogs.get(self.role, ([], []))[0]
         self.activate(info, previous)
         start = len(self.ledger.calls)
         count = len(info.answers)
         action, done = self.take_action(info)
-        # Upstream only collects answers with a FINAL ANSWER prefix. Collect a standalone
-        # box from the model's answer, never from code, tool output or a prompt.
+        # Upstream may append arbitrary text after FINAL ANSWER. Store only validated
+        # numeric candidates and never extract votes from tool parameters or raw stdout.
+        del info.answers[count:]
         for call in self.ledger.calls[start:]:
-            if call["kind"] not in ("reasoning", "tool_answer"):
-                continue
-            raw = call["output"]
-            value = marked_number(raw)
-            if value:
-                if len(info.answers) == count:
+            if call["kind"] in ("reasoning", "tool_answer"):
+                value = marked_number(call["output"])
+                if value:
                     info.add_answer(value)
-                else:
-                    info.answers[-1] = value
-                action.result["answer"] = value
+        if self.action != STOP:
+            action.result["answer"] = info.answers[-1] if info.answers else ""
         self.deactivate()
         info.dialogs[self.role] = (self.dialog_history, self.simplified_dialog_history)
         info.workflow.add_action(action)
@@ -293,5 +371,5 @@ class LocalAgent(Reasoning_Agent):
 
 def vote(answers):
     # The released majority_vote resolves ties by last distinct candidate.
-    counts = Counter(answers)
-    return max(reversed(counts), key=counts.get)
+    counts = Counter(a for a in answers if a)
+    return max(reversed(counts), key=counts.get) if counts else ""

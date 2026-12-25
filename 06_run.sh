@@ -4,10 +4,14 @@ cd "$(dirname "$0")"
 source comparison/env.sh
 export CUDA_VISIBLE_DEVICES="" PYTHONUNBUFFERED=1
 unset PUPPETEER_ALIGNED PUPPETEER_BUDGET
+if [[ "${1:-}" == v2 ]]; then
+    shift
+    exec bash 04_run.sh budget-v2 "$@"
+fi
 comparison_python
 if [[ "${1:-}" == status ]]; then
     shift
-    exec "$EXP_PYTHON" -m comparison.status "${1:-runs/puppeteer-budget-full-7}"
+    exec "$EXP_PYTHON" -m comparison.status "${1:-runs/puppeteer-budget-v3-full-7}"
 fi
 mkdir -p logs
 log="logs/puppeteer-budget-$(date +%Y%m%d-%H%M%S)-$$.log"

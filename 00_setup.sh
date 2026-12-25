@@ -41,8 +41,17 @@ if [[ "$mode" != vllm ]]; then
     if ! "$EXP_PYTHON" -c 'import tenacity,yaml' 2>/dev/null; then
         install_packages "$EXP_PYTHON" --upgrade --target "$PWD/.comparison-tools" --no-deps tenacity==9.1.2 PyYAML==6.0.3
     fi
+    if ! "$EXP_PYTHON" -c 'import sys; sys.exit(sys.version_info < (3,11))'; then
+        echo '新版工具需要 Python 3.11+，请先指定 EXP_PYTHON 为含 torch 和 modelscope 的 3.11/3.12 解释器。' >&2
+        exit 2
+    fi
+    if ! "$EXP_PYTHON" -c 'from importlib.metadata import version; import wasi_python; assert version("wasi-python")=="0.1.8" and version("wasmtime")=="51.0.0"' 2>/dev/null; then
+        install_packages "$EXP_PYTHON" --only-binary=:all: --upgrade --target "$PWD/.comparison-tools" wasi-python==0.1.8 wasmtime==51.0.0
+    fi
+    echo '[工具] 首次启动 Python 沙箱需本地编译并缓存，可能需要几十秒'
+    "$EXP_PYTHON" -m aligned.tools
     "$EXP_PYTHON" -m comparison.data
-    "$EXP_PYTHON" -m unittest -v comparison.test_comparison aligned.test_aligned
+    "$EXP_PYTHON" -m unittest -v comparison.test_comparison aligned.test_aligned budget.test_budget
     if [[ "$mode" == client ]]; then exit 0; fi
 fi
 unset PYTHONPATH
