@@ -1,4 +1,4 @@
-"""Read aligned Puppeteer JSON logs. No model, network or training imports."""
+"""Read aligned Puppeteer and Tree-GRPO logs. No model, network or training imports."""
 
 import argparse
 import json
@@ -98,8 +98,53 @@ def branch_agreement(rows):
     return wins, comparisons, forks
 
 
+def token_report(rows):
+    usage = Counter()
+    for row in rows:
+        usage.update(row["usage"])
+    print(
+        f"Token 合计  Agent={sum(r['agent_tokens'] for r in rows)}"
+        f"  输入={usage['prompt']}  输出={usage['completion']}"
+        f"  编码器={usage['encoder_tokens']}  路径累计={sum(r['logical_tokens'] for r in rows)}"
+    )
+
+
+def tree_report(run, split, last, cfg):
+    files = sorted((run / "tree_grpo" / split).glob("[0-9][0-9][0-9].json"))
+    if not files:
+        return
+    rows = [json.loads(f.read_text()) for f in files[-last:]]
+    low, high = cfg["config"]["low"], cfg["config"]["high"]
+    print(
+        f"\n{run}  Tree-GRPO  {split}  最近 {len(rows)}/{len(files)} 题  阈值={low:g}, {high:g}"
+    )
+    token_report(rows)
+    ds = [d for r in rows for d in r["decisions"]]
+    for tag, group in (
+        ("全部", ds),
+        ("根节点", [d for d in ds if d["parent"] == -1]),
+        ("后续", [d for d in ds if d["parent"] != -1]),
+    ):
+        if not group:
+            continue
+        target = Counter(d["wanted"] for d in group)
+        actual = Counter(d["actual"] for d in group)
+        limited = sum(d["actual"] < d["wanted"] for d in group)
+        repeats = sum(len(set(d["selected"])) < d["actual"] for d in group)
+        print(
+            f"{tag}  决策={len(group)}  目标叉数={dict(sorted(target.items()))}"
+            f"  实际叉数={dict(sorted(actual.items()))}  缩减={limited}  兄弟重复={repeats}"
+        )
+        if split == "train" and len(group) >= 3:
+            hs = sorted(d["entropy"] for d in group)
+            print(
+                f"  训练熵  1/3分位={hs[len(hs) // 3]:.6f}  2/3分位={hs[2 * len(hs) // 3]:.6f}"
+            )
+
+
 def report(run, split, last):
     cfg = json.loads((run / "config.json").read_text())
+    tree_report(run, split, last, cfg)
     files = sorted((run / "puppeteer" / split).glob("[0-9][0-9][0-9].json"))
     if not files:
         return
@@ -107,8 +152,9 @@ def report(run, split, last):
     n = len(actions)
     rows = [json.loads(f.read_text()) for f in files[-last:]]
     print(
-        f"\n{run}  {split}  最近 {len(rows)}/{len(files)} 题  N={n}  均匀={1 / n:.2%}  阈值={2 / n:.2%}"
+        f"\n{run}  Puppeteer  {split}  最近 {len(rows)}/{len(files)} 题  N={n}  均匀={1 / n:.2%}  阈值={2 / n:.2%}"
     )
+    token_report(rows)
     all_d = [d for r in rows for d in r["decisions"]]
     for tag, ds in [
         ("全部", all_d),

@@ -117,7 +117,9 @@ def phase(folder, method, backend, cfg, rows, train):
             r = record["routing"]
             print(
                 f"{method} {name} {i + 1}/{len(rows)} {row['id']} calls={record['usage']['calls']} "
-                f"tokens={record['agent_tokens']} ok={record['ok']} H={r['mean_entropy']:.5f} pmax={r['mean_pmax']:.5f} "
+                f"tokens={record['agent_tokens']} prompt={record['usage'].get('prompt', 0)} "
+                f"completion={record['usage'].get('completion', 0)} encoder={record['usage'].get('encoder_tokens', 0)} "
+                f"ok={record['ok']} H={r['mean_entropy']:.5f} pmax={r['mean_pmax']:.5f} "
                 f"root_H={r['root_entropy']:.5f} root_pmax={r['root_pmax']:.5f} "
                 f"top={r['dominant_agent']}({r['dominant_agent_share']:.1%}) paths={r['unique_paths']}/{r['leaves']} "
                 f"last5_paths={window['unique_paths']} last5_top_share={window['dominant_path_share']:.1%} {record['seconds']:.1f}s",
@@ -182,6 +184,7 @@ def manifest(mode, cfg, train, test, meta):
         "roles": list(pool.roles),
         "memory": False,
         "dynamic_mask": False,
+        "answer_format": "AIME integer, FINAL ANSWER or boxed",
         "tools": {
             "python": "Monty",
             "file": "branch files",
@@ -195,6 +198,8 @@ def manifest(mode, cfg, train, test, meta):
             "clip_grad": None,
         },
         "tree_grpo": {
+            "replacement": False,
+            "ratio": "conditional on earlier sibling draws",
             "clip_grad": 1.0,
             "clip_ratio": 0.2,
             "epochs": cfg.epochs,
@@ -255,13 +260,23 @@ def main():
         help="Enable Tavily Search/Extract and arXiv for both arms",
     )
     parser.add_argument("--graph", choices=("paper", "readme"), default="paper")
+    parser.add_argument(
+        "--low", type=float, default=Config.low, help="3 叉的归一化熵下限"
+    )
+    parser.add_argument(
+        "--high", type=float, default=Config.high, help="4 叉的归一化熵下限"
+    )
     parser.add_argument("--run", type=Path)
     args = parser.parse_args()
+    if not 0 <= args.low < args.high <= 1:
+        parser.error("需要 0 <= low < high <= 1")
     torch.set_num_threads(1)
     suffix = "web-" if args.web else ""
     if args.graph == "readme":
         suffix += "readme-"
-    run = args.run or Path(f"runs/aligned-{suffix}{args.mode}-{args.seed}")
+    if (args.low, args.high) != (Config.low, Config.high):
+        suffix += f"h{args.low}-{args.high}-"
+    run = args.run or Path(f"runs/aligned-v2-{suffix}{args.mode}-{args.seed}")
     run.mkdir(parents=True, exist_ok=True)
     with (run / ".lock").open("a") as lock:
         try:
@@ -272,7 +287,14 @@ def main():
         experiment(
             run,
             args.mode,
-            Config(web=args.web, seed=args.seed, depth=depth, parallel=parallel),
+            Config(
+                web=args.web,
+                seed=args.seed,
+                depth=depth,
+                parallel=parallel,
+                low=args.low,
+                high=args.high,
+            ),
         )
 
 

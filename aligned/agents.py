@@ -44,12 +44,17 @@ LOG = logging.getLogger("aligned")
 
 
 def number(raw):
-    raw = raw.strip()
-    return (
-        integer(raw)
-        or integer(boxed(raw))
-        or integer(raw.removeprefix("FINAL ANSWER:").strip())
-    )
+    """An explicit final answer supersedes boxes in the earlier reasoning."""
+    candidate = raw.rsplit("FINAL ANSWER:", 1)[-1].strip()
+    return integer(candidate) or integer(boxed(candidate))
+
+
+def marked_number(raw):
+    """Reasoning may contain intermediate numbers. Require a final marker or box."""
+    return number(raw) if "FINAL ANSWER:" in raw else integer(boxed(raw))
+
+
+BOX_HINT = r"For an AIME final answer you may use FINAL ANSWER: \boxed{n}, where n is an integer from 0 to 999."
 
 
 def new_problem(question):
@@ -188,6 +193,9 @@ class Ledger:
         prompt = "\n".join(PROMPTS["gsm_aggregation"]).format(
             str([a + "\n" for a in candidates])
         )
+        prompt += (
+            "\nFor AIME, a single \\boxed{n} is also accepted instead of plain digits."
+        )
         text, cost = self.query(role, "aggregate", prompt)
         return number(text or (candidates[-1] if candidates else "")), cost
 
@@ -207,6 +215,16 @@ class LocalAgent(Reasoning_Agent):
         )
         self.json_turns = min(10, ledger.free)
         self.answered_tool = False
+
+    def _query(self, query):
+        # Keep the upstream role prompt and JSON tool schema intact. Only add
+        # the AIME convention to prompts that request an actual answer.
+        if self.answered_tool or (
+            self.action not in (TOOLS | ONLINE)
+            and "FINAL ANSWER:" in query.partition("*Your previous reasoning")[0]
+        ):
+            query += "\n" + BOX_HINT
+        return super()._query(query)
 
     def _get_query_function(self):
         def query(messages, system_prompt=None):
@@ -250,7 +268,22 @@ class LocalAgent(Reasoning_Agent):
     def execute(self, info):
         previous = info.dialogs.get(self.role, ([], []))[0]
         self.activate(info, previous)
+        start = len(self.ledger.calls)
+        count = len(info.answers)
         action, done = self.take_action(info)
+        # Upstream only collects answers with a FINAL ANSWER prefix. Collect a standalone
+        # box from the model's answer, never from code, tool output or a prompt.
+        for call in self.ledger.calls[start:]:
+            if call["kind"] not in ("reasoning", "tool_answer"):
+                continue
+            raw = call["output"]
+            value = marked_number(raw)
+            if value:
+                if len(info.answers) == count:
+                    info.add_answer(value)
+                else:
+                    info.answers[-1] = value
+                action.result["answer"] = value
         self.deactivate()
         info.dialogs[self.role] = (self.dialog_history, self.simplified_dialog_history)
         info.workflow.add_action(action)

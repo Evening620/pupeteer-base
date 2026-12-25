@@ -5,7 +5,7 @@ import re
 from collections import Counter
 from contextlib import redirect_stdout
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import log
 from types import SimpleNamespace
 
@@ -19,7 +19,17 @@ from pilot.runtime import STOP, seed
 from pilot.sampling import Edge, update
 from puppeteer.inference.policy.REINFORCE_continuous import ReinforcePolicy
 
-from .agents import ROOT, History, Ledger, LocalAgent, Pool, new_problem, number, vote
+from .agents import (
+    ROOT,
+    History,
+    Ledger,
+    LocalAgent,
+    Pool,
+    marked_number,
+    new_problem,
+    number,
+    vote,
+)
 
 
 class Router(ReinforcePolicy):
@@ -74,6 +84,19 @@ class DecisionEdge(Edge):
     bonus: float = 0.0
     event: str = ""
     baseline: float = 0.0
+    draw_prob: float = 0.0
+
+
+def tree_draws(p, count):
+    """Ordered sampling without replacement. Do not draw zero-mass actions."""
+    count = min(count, int((p > 0).sum()))
+    ids = torch.multinomial(p, count, replacement=False).tolist()
+    remaining = torch.ones_like(p, dtype=torch.bool)
+    draws = []
+    for a in ids:
+        draws.append((remaining.clone(), float(p[a] / p[remaining].sum())))
+        remaining[a] = False
+    return ids, draws
 
 
 def auxiliary(role, previous, following, output, gold, cfg):
@@ -98,7 +121,7 @@ def auxiliary(role, previous, following, output, gold, cfg):
     malformed = (
         last
         and last.action["action"] in SOLVE
-        and not number(last.result["step_data"].partition("FINAL ANSWER:")[2])
+        and not marked_number(last.result["step_data"])
     )
     if new and malformed:
         return "reformatted", cfg.recover
@@ -164,9 +187,7 @@ def sample(router, method, cfg, question, rng):
                 wanted = len(raw)
             else:
                 wanted = width(h, cfg)
-                ids = torch.multinomial(
-                    p, min(1 + extra, wanted), replacement=True
-                ).tolist()
+                ids, draws = tree_draws(p, min(1 + extra, wanted))
                 raw = ids
             extra -= len(ids) - 1
             parent = branch.path[-1] if branch.path else -1
@@ -201,11 +222,12 @@ def sample(router, method, cfg, question, rng):
                         parent,
                         branch.info,
                         x,
-                        torch.ones_like(p, dtype=torch.bool),
+                        torch.ones_like(p, dtype=torch.bool) if base else draws[j][0],
                         a,
                         float(p[a]),
                         0,
                         root=idx if parent < 0 else edges[parent].root,
+                        draw_prob=0.0 if base else draws[j][1],
                     )
                 )
                 pending.append((idx, nxt))
@@ -234,6 +256,8 @@ def sample(router, method, cfg, question, rng):
                 "call_ids": list(range(first, len(ledger.calls))),
                 "output": action.result["step_data"] or "",
             }
+            if not base:
+                e.record["draw_prob"] = e.draw_prob
         records.extend(edges[i].record for i, _ in pending)
         ledger.reserved = 0
     leaves = []
@@ -306,8 +330,11 @@ def score(
                 r["action"], e.state, e.state_after, r["output"], gold, cfg
             )
         credit(edges, leaves, "tree_grpo")
+        # Root baselines use the original policy. For the clipped ratio, both
+        # old and new probabilities condition on the same earlier sibling draws.
+        draws = [replace(e, old=e.draw_prob) for e in edges]
         stats.update(
-            update(router.policy_network, router.optimizer, edges, "tree", cfg)
+            update(router.policy_network, router.optimizer, draws, "tree", cfg)
         )
         for e, r in zip(edges, records, strict=True):
             r.update(

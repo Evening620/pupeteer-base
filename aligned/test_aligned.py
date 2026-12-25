@@ -6,18 +6,30 @@ import tempfile
 import unittest
 from collections import Counter
 from contextlib import redirect_stdout
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 
 import torch
 
 from comparison.agents import ACTIONS, ONLINE
+from comparison.rollout import width
 from pilot import dual
+from pilot.sampling import masked
 from puppeteer.inference.policy.REINFORCE_continuous import ReinforcePolicy
 
 from .__main__ import Config, experiment
-from .agents import Ledger, LocalAgent, LocalBackend, Pool, new_problem, vote
-from .rollout import Router, run_question
+from .agents import (
+    Ledger,
+    LocalAgent,
+    LocalBackend,
+    Pool,
+    marked_number,
+    new_problem,
+    number,
+    vote,
+)
+from .rollout import Router, auxiliary, run_question, tree_draws
 from .tools import local_tool
 from .web import web_tool
 
@@ -112,6 +124,16 @@ class Aligned(unittest.TestCase):
                 for j in range(5):
                     result = run_question(router, {**ROW, "hash": str(j)}, method, cfg)
                     self.assertLessEqual(result["usage"]["calls"], 32)
+                    self.assertEqual(
+                        result["agent_tokens"],
+                        sum(
+                            g["prompt"] + g["completion"] for g in result["generations"]
+                        ),
+                    )
+                    self.assertEqual(
+                        result["logical_tokens"],
+                        sum(l["tokens"] for l in result["leaves"]),
+                    )
                     ids = [i for e in result["edges"] for i in e["call_ids"]] + [
                         l["aggregate_call"] for l in result["leaves"]
                     ]
@@ -119,6 +141,16 @@ class Aligned(unittest.TestCase):
                     for d in result["decisions"]:
                         self.assertEqual(d["legal_count"], 14 if web else 11)
                         self.assertAlmostEqual(sum(d["prob"]), 1, places=5)
+                        self.assertEqual(len(set(d["selected"])), d["actual"])
+                        if method == "tree_grpo":
+                            self.assertEqual(d["wanted"], width(d["entropy"], cfg))
+                            mass = 1.0
+                            for e in result["edges"]:
+                                if e["parent"] == d["parent"]:
+                                    self.assertAlmostEqual(
+                                        e["draw_prob"], e["prob"] / mass, places=5
+                                    )
+                                    mass -= e["prob"]
                     for leaf in result["leaves"]:
                         self.assertLessEqual(len(leaf["path"]), 4)
                         if method == "puppeteer":
@@ -127,6 +159,71 @@ class Aligned(unittest.TestCase):
                                 path.append("TerminatorAgent")
                             self.assertEqual(path, leaf["policy_actions"])
                             self.assertLessEqual(len(result["leaves"]), 3)
+
+    def test_draw_conditionals(self):
+        p = torch.tensor([0.5, 0.3, 0.2, 0.0])
+        ids, draws = tree_draws(p, 4)
+        self.assertEqual(set(ids), {0, 1, 2})
+        self.assertEqual(len(ids), 3)
+        for j, (idx, (mask, old)) in enumerate(zip(ids, draws, strict=True)):
+            self.assertTrue(mask[idx])
+            self.assertFalse(mask[ids[:j]].any())
+            self.assertAlmostEqual(float(masked(lambda x: x, p, mask)[idx]) / old, 1.0)
+        self.assertAlmostEqual(draws[-1][1], 1.0)
+        self.assertEqual(
+            [width(h, Config()) for h in (0.97999, 0.98, 0.99699, 0.997)], [2, 3, 3, 4]
+        )
+
+    def test_boxed_candidates_and_recovery(self):
+        pool = Pool(False)
+        backend = LocalBackend(mock=True)
+        ledger = Ledger(backend, 32, 7, pool)
+        info = new_problem("3+4")
+        outputs = [
+            r"First \boxed{2}, then \boxed{008}",
+            r"FINAL ANSWER: \boxed{007}",
+            r"\boxed{7}",
+        ]
+        with (
+            patch.object(
+                backend, "generate", side_effect=[(s, 10, 10, False) for s in outputs]
+            ) as generate,
+            redirect_stdout(io.StringIO()),
+        ):
+            LocalAgent(pool.actions.index("reasoning"), ledger).execute(info)
+            old = deepcopy(info)
+            LocalAgent(pool.actions.index("modify"), ledger).execute(info)
+            self.assertEqual(info.answers, ["8", "7"])
+            self.assertEqual(
+                auxiliary("modify", old, info, outputs[1], "7", Config()),
+                ("corrected", 0.2),
+            )
+            self.assertEqual(ledger.aggregate(info, "modify"), ("7", 20))
+            self.assertIn("8", generate.call_args.args[0])
+        self.assertEqual(marked_number(r"found \boxed{002} but FINAL ANSWER: 7"), "7")
+        self.assertEqual(number("007"), "7")
+        for invalid in ("some 123", r"\boxed{1234}", r"\boxed{9.5}", r"\boxed{99"):
+            self.assertEqual(marked_number(invalid), "")
+
+    def test_boxed_tool_answer(self):
+        pool = Pool(False)
+        backend = LocalBackend(mock=True)
+        ledger = Ledger(backend, 32, 7, pool)
+        info = new_problem("3+4")
+        with (
+            patch.object(
+                backend,
+                "generate",
+                side_effect=[
+                    ('{"parameter":"problem.txt"}', 5, 4, False),
+                    (r"\boxed{007}", 8, 4, False),
+                ],
+            ),
+            redirect_stdout(io.StringIO()),
+        ):
+            action = LocalAgent(pool.actions.index("read_file"), ledger).execute(info)
+        self.assertEqual(info.answers, ["7"])
+        self.assertEqual(action.result["answer"], "7")
 
     def test_tool_pipeline(self):
         info = new_problem("3+4")
